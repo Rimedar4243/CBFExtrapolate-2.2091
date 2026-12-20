@@ -589,10 +589,121 @@ static double rotationLead(PlayerObject *player, PlayerObject *fake,
   return std::clamp(lead, -kMaxRotationLead, kMaxRotationLead);
 }
 
+// The rest of the state GD's movement code carries from one step to the next.
+// The list is GD's own: every movement field of PlayerCheckpoint that
+// syncFakePlayer does not copy itself, plus the per-level behaviour switches.
+// Whatever is not copied would keep the value an older prediction left in the
+// fake player and send the next one off the real path.
+static void syncFakeMovementState(PlayerObject *fake, PlayerObject *real) {
+  fake->m_accelerationOrSpeed = real->m_accelerationOrSpeed;
+  fake->m_affectedByForces = real->m_affectedByForces;
+  fake->m_ballSpinning = real->m_ballSpinning;
+  fake->m_changedDirectionsTime = real->m_changedDirectionsTime;
+  fake->m_collidingBetweenSteps = real->m_collidingBetweenSteps;
+  fake->m_controlsDisabled = real->m_controlsDisabled;
+  fake->m_currentSlope2 = real->m_currentSlope2;
+  fake->m_currentSlopeYVelocity = real->m_currentSlopeYVelocity;
+  fake->m_decelerationRamp = real->m_decelerationRamp;
+  fake->m_decreaseBoostSlide = real->m_decreaseBoostSlide;
+  fake->m_diagonalYStep = real->m_diagonalYStep;
+  fake->m_fallSpeed = real->m_fallSpeed;
+  fake->m_fallStartY = real->m_fallStartY;
+  fake->m_fixGravityBug = real->m_fixGravityBug;
+  fake->m_forcedSlideLeft = real->m_forcedSlideLeft;
+  fake->m_forcedSlideRight = real->m_forcedSlideRight;
+  fake->m_forcedSlopeSlide = real->m_forcedSlopeSlide;
+  fake->m_gameModeChangedTime = real->m_gameModeChangedTime;
+  fake->m_groundYVelocity = real->m_groundYVelocity;
+  fake->m_hasPlatformMomentum = real->m_hasPlatformMomentum;
+  fake->m_hasStartedFalling = real->m_hasStartedFalling;
+  fake->m_isAccelerating = real->m_isAccelerating;
+  fake->m_isBallRotating = real->m_isBallRotating;
+  fake->m_isCurrentSlopeTop = real->m_isCurrentSlopeTop;
+  fake->m_isLocked = real->m_isLocked;
+  fake->m_isMoving = real->m_isMoving;
+  fake->m_isOnIce = real->m_isOnIce;
+  fake->m_isRising = real->m_isRising;
+  fake->m_isRotating = real->m_isRotating;
+  fake->m_isSliding = real->m_isSliding;
+  fake->m_lastFlipTime = real->m_lastFlipTime;
+  fake->m_lastGroundXDeltaTime = real->m_lastGroundXDeltaTime;
+  fake->m_lastGroundedPos = real->m_lastGroundedPos;
+  fake->m_lastLandTime = real->m_lastLandTime;
+  fake->m_lastPlayerPos = real->m_lastPlayerPos;
+  fake->m_lastRotation = real->m_lastRotation;
+  fake->m_lastSlideLeft = real->m_lastSlideLeft;
+  fake->m_lastSlopeSnapAtFarEdge = real->m_lastSlopeSnapAtFarEdge;
+  fake->m_lastSlopeSnapAtNearEdge = real->m_lastSlopeSnapAtNearEdge;
+  fake->m_lastSlopeSnapOffset = real->m_lastSlopeSnapOffset;
+  fake->m_lastSlopeSnapY = real->m_lastSlopeSnapY;
+  fake->m_lastSpiderFlipTime = real->m_lastSpiderFlipTime;
+  fake->m_leftPressedFirst = real->m_leftPressedFirst;
+  fake->m_maybeReverseSpeed = real->m_maybeReverseSpeed;
+  fake->m_noPotentialSlope = real->m_noPotentialSlope;
+  fake->m_objectSnappedTo = real->m_objectSnappedTo;
+  fake->m_platformRideTime = real->m_platformRideTime;
+  fake->m_platformXMove = real->m_platformXMove;
+  fake->m_prevCollisionBottom = real->m_prevCollisionBottom;
+  fake->m_prevCollisionTop = real->m_prevCollisionTop;
+  fake->m_reverseCooldown = real->m_reverseCooldown;
+  fake->m_reverseSync = real->m_reverseSync;
+  fake->m_reverseSyncStep = real->m_reverseSyncStep;
+  fake->m_ringJumpedSincePress = real->m_ringJumpedSincePress;
+  fake->m_rotateSpeed = real->m_rotateSpeed;
+  fake->m_rotationSpeed = real->m_rotationSpeed;
+  fake->m_scaleXRelated2 = real->m_scaleXRelated2;
+  fake->m_scaleXRelated3 = real->m_scaleXRelated3;
+  fake->m_scaleXRelated4 = real->m_scaleXRelated4;
+  fake->m_scaleXRelated5 = real->m_scaleXRelated5;
+  fake->m_slideSlopeAngle = real->m_slideSlopeAngle;
+  fake->m_slopeCenterOffset = real->m_slopeCenterOffset;
+  fake->m_slopeEndTime = real->m_slopeEndTime;
+  fake->m_slopeJumpCount = real->m_slopeJumpCount;
+  fake->m_slopeJumpResetTime = real->m_slopeJumpResetTime;
+  fake->m_slopeResnapped = real->m_slopeResnapped;
+  fake->m_slopeSlidingMaybeRotated = real->m_slopeSlidingMaybeRotated;
+  fake->m_slopeSpeedBonus = real->m_slopeSpeedBonus;
+  fake->m_slopeStartTime = real->m_slopeStartTime;
+  fake->m_slopeVelocity = real->m_slopeVelocity;
+  fake->m_snapDistance = real->m_snapDistance;
+  fake->m_specialGroundHit = real->m_specialGroundHit;
+  fake->m_stateBoostX = real->m_stateBoostX;
+  fake->m_stateBoostY = real->m_stateBoostY;
+  fake->m_stateJumpBuffered = real->m_stateJumpBuffered;
+  fake->m_stateNoWallPush = real->m_stateNoWallPush;
+  fake->m_stateOnGround = real->m_stateOnGround;
+  fake->m_statePreJump = real->m_statePreJump;
+  fake->m_stateScale = real->m_stateScale;
+  fake->m_usedRingThisStep = real->m_usedRingThisStep;
+  fake->m_wasCollidingTopOrBottom = real->m_wasCollidingTopOrBottom;
+  fake->m_wasRobotJump = real->m_wasRobotJump;
+  fake->m_wasTeleported = real->m_wasTeleported;
+  fake->m_yStart = real->m_yStart;
+  fake->m_yVelocityBeforeSlope = real->m_yVelocityBeforeSlope;
+  fake->m_yVelocityRelated = real->m_yVelocityRelated;
+
+  // not part of PlayerCheckpoint
+  fake->m_stateRingJump = real->m_stateRingJump;
+  fake->m_isPlatformer = real->m_isPlatformer;
+  fake->m_fixRobotJump = real->m_fixRobotJump;
+  fake->m_enable22Changes = real->m_enable22Changes;
+  fake->m_enableImpulseFix = real->m_enableImpulseFix;
+  fake->m_disablePlayerSqueeze = real->m_disablePlayerSqueeze;
+  fake->m_maybeCanRunIntoBlocks = real->m_maybeCanRunIntoBlocks;
+  fake->m_hasEverHitRing = real->m_hasEverHitRing;
+  fake->m_lastJumpTime = real->m_lastJumpTime;
+  fake->m_groundObjectMaterial = real->m_groundObjectMaterial;
+  fake->m_isOutOfBounds = real->m_isOutOfBounds;
+  fake->m_unkAngle1 = real->m_unkAngle1;
+  fake->m_unkA29 = real->m_unkA29;
+  fake->m_unkA99 = real->m_unkA99;
+}
+
 static void syncFakePlayer(PlayerObject *fake, PlayerObject *real) {
   if (!fake || !real)
     return;
   fake->copyAttributes(real);
+  syncFakeMovementState(fake, real);
 
   fake->setPosition(real->getPosition());
   fake->setRotation(real->getRotation());

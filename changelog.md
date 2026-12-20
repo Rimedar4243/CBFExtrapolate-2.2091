@@ -1,3 +1,13 @@
+# 2.5.2
+- Update notice in the main menu: when a newer release of this fork is on GitHub, one click on Update downloads, verifies and installs it; a restart makes it active
+  - The file is only installed if its checksum, mod id, version, GD version and platform all match; otherwise the current version is kept
+  - Checked once per game start, never during a level; can be turned off in the settings
+  - iOS opens the download page instead
+- More accurate prediction (only the invisible fake player is changed)
+  - The fake player now starts every prediction from the complete movement state of the real one; about 100 more fields are copied, where leftovers of an older prediction could be used before (jump buffering, boosts, slopes, robot jump, per-level physics switches)
+  - Speed portals are predicted, including the wave's slope
+  - An orb that is only touched is no longer treated as used, so a click later in the same prediction can still use it
+
 # 2.5.1
 - Icon rotation is now extrapolated in every game mode: cube, ball, wave, robot and spider join ship, UFO and swing
   - Uses the last two physics steps: a rotation that is settling slows down with the icon instead of overshooting, a reversal is corrected on the next step, and a cube on flat ground is never drawn past the next quarter turn

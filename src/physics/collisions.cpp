@@ -329,6 +329,37 @@ void bumpPlayerFromGJBGL(GJBaseGameLayer *pl, PlayerObject *player,
 // and meaningless outside Windows. The bindings' own (virtual) getOrientedBox /
 // updateOrientedBox are used below instead.
 
+// Speed portals: player speed and the matching horizontal multiplier (the known
+// 251.2 / 311.6 / 387.4 / 468 / 576 units per second). Only these two
+// fields are set, and only on the fake player; the layer's own speed is real
+// game state and stays untouched.
+static bool applySpeedPortal(PlayerObject *player, int objectID) {
+  switch (objectID) {
+  case 200:
+    player->m_playerSpeed = 0.7f;
+    player->m_speedMultiplier = 5.98;
+    return true;
+  case 201:
+    player->m_playerSpeed = 0.9f;
+    player->m_speedMultiplier = 5.77;
+    return true;
+  case 202:
+    player->m_playerSpeed = 1.1f;
+    player->m_speedMultiplier = 5.87;
+    return true;
+  case 203:
+    player->m_playerSpeed = 1.3f;
+    player->m_speedMultiplier = 6.0;
+    return true;
+  case 1334:
+    player->m_playerSpeed = 1.6f;
+    player->m_speedMultiplier = 6.0;
+    return true;
+  default:
+    return false;
+  }
+}
+
 void collisionCheckObjects(GJBaseGameLayer *pl, PlayerObject *player,
                            std::vector<GameObject *> *objects, int objectCount,
                            float dt, bool enableSolids) {
@@ -509,7 +540,11 @@ void collisionCheckObjects(GJBaseGameLayer *pl, PlayerObject *player,
       if (!player->m_isShip && !player->m_isBird && !player->m_isDart &&
           !player->m_isSwing && !((RingObject *)object)->m_isSpawnOnly) {
         phys::ringJump(player, (RingObject *)object);
-        activateForTrajectory(obj, player);
+        // Only a ring that was really used is spent. One that is merely
+        // touched must stay available for a click later in this prediction.
+        if (player->m_usedRings.count(object->m_uniqueID)) {
+          activateForTrajectory(obj, player);
+        }
       }
       break;
     case GameObjectType::YellowJumpPad:
@@ -606,6 +641,11 @@ void collisionCheckObjects(GJBaseGameLayer *pl, PlayerObject *player,
     case GameObjectType::EnterEffectObject:
     case GameObjectType::Modifier:
       obj->activatedByPlayer(player);
+
+      if (Bot::get()->trajectory().isFakePlayer(player) &&
+          applySpeedPortal(player, obj->m_objectID)) {
+        break;
+      }
 
       if (obj->m_isTouchTriggered) {
         // Bot::get()->trajectory().scheduleAction(
