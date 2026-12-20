@@ -15,12 +15,9 @@ bool activatedPlatformer(EnhancedGameObject *object, bool isPlatformer) {
   return false;
 }
 
-void *hasBeenActivatedByPlayerOrig = nullptr;
-
-$execute {
-  hasBeenActivatedByPlayerOrig =
-      reinterpret_cast<void *>(geode::base::get() + 0x1a1b70);
-}
+// The hard-coded 2.2081 offset of EnhancedGameObject::hasBeenActivatedByPlayer
+// was removed: it was never called, is wrong on 2.2091 and meaningless outside
+// Windows. The check below reads the activation flags directly.
 
 // this doesn't work in trajectory for some odd reason
 bool hasBeenActivatedByPlayer(PlayerObject *player,
@@ -36,9 +33,5 @@ bool hasBeenActivatedByPlayer(PlayerObject *player,
   }
 
   return object->m_activatedByPlayer2;
-
-  // auto func = reinterpret_cast<bool (*)(EnhancedGameObject*,
-  // PlayerObject*)>(hasBeenActivatedByPlayerOrig); return func(object,
-  // player);
 }
 } // namespace phys

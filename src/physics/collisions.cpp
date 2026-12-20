@@ -12,7 +12,7 @@ namespace phys {
 int checkPlayerCollisions(GJBaseGameLayer *gameLayer, PlayerObject *player) {
   // bool wasJustTeleported = player->m_wasTeleported;
   player->m_wasTeleported = false;
-  player->m_ringJumpRelated = false;
+  player->m_usedRingThisStep = false;
   player->m_collidedTopMinY = 0.0;
   player->m_collidedBottomMaxY = 0.0;
   player->m_collidedLeftMaxX = 0.0;
@@ -21,19 +21,19 @@ int checkPlayerCollisions(GJBaseGameLayer *gameLayer, PlayerObject *player) {
   player->m_wasOnSlope = player->m_isOnSlope;
   player->m_isOnSlope = false;
 
-  bool isOnGround = player->m_isOnGround2;
-  player->m_isOnGround4 = isOnGround;
-  if (isOnGround && !player->m_platformerMovingLeft &&
-      !player->m_platformerMovingRight && player->m_maybeSlidingTime > 0) {
-    player->m_maybeSlidingTime = 0;
-    player->m_maybeSlidingStartTime = player->m_totalTime;
+  bool isOnGround = player->m_touchingGround;
+  player->m_wasTouchingGround = isOnGround;
+  if (isOnGround && !player->m_forcedSlideLeft &&
+      !player->m_forcedSlideRight && player->m_slopeJumpCount > 0) {
+    player->m_slopeJumpCount = 0;
+    player->m_slopeJumpResetTime = player->m_totalTime;
   }
 
-  if (player->m_unk669) {
+  if (player->m_noPotentialSlope) {
     player->m_currentPotentialSlope = nullptr;
   }
   [[maybe_unused]] GameObject *addedSlope;
-  player->m_unk669 = true;
+  player->m_noPotentialSlope = true;
   player->m_potentialSlopeMap.clear();
   GameObject *currentSlope = player->m_currentPotentialSlope;
   if (currentSlope) {
@@ -94,12 +94,17 @@ int checkPlayerCollisions(GJBaseGameLayer *gameLayer, PlayerObject *player) {
       auto playerPosition = player->getPosition();
       player->setPosition({-1.0842022e-19, playerPosition.x});
       player->hitGround(nullptr, true);
+#ifndef GEODE_IS_IOS
+      // no iOS address for PlayerObject::updateCollide in the 2.2091 bindings
+      // yet; this only runs on the fake (visual) player, so skipping it there
+      // only loses the collision-log bookkeeping for this rare case.
       player->updateCollide(PlayerCollisionDirection::Top, nullptr);
-      player->m_isOnGround2 = false;
+#endif
+      player->m_touchingGround = false;
       return 0;
     }
     exceededBounds = true;
-  } else if (!player->m_maybeIsBoosted) {
+  } else if (!player->m_isRising) {
     // i don't know
   }
 
@@ -319,18 +324,13 @@ void bumpPlayerFromGJBGL(GJBaseGameLayer *pl, PlayerObject *player,
 //     return ret;
 // }
 
-static void *g_PlayerObject_getOrientedBox = nullptr;
-static void *g_PlayerObject_updateOrientedBox = nullptr;
-
-$execute {
-  g_PlayerObject_getOrientedBox =
-      reinterpret_cast<void *>(geode::base::get() + 0x38a8c0);
-  g_PlayerObject_updateOrientedBox =
-      reinterpret_cast<void *>(geode::base::get() + 0x19e5f0);
-}
+// The hard-coded 2.2081 offsets for PlayerObject::getOrientedBox /
+// updateOrientedBox were removed: they were never called, are wrong on 2.2091
+// and meaningless outside Windows. The bindings' own (virtual) getOrientedBox /
+// updateOrientedBox are used below instead.
 
 void collisionCheckObjects(GJBaseGameLayer *pl, PlayerObject *player,
-                           gd::vector<GameObject *> *objects, int objectCount,
+                           std::vector<GameObject *> *objects, int objectCount,
                            float dt, bool enableSolids) {
   if (objectCount <= 0)
     return;
@@ -538,7 +538,7 @@ void collisionCheckObjects(GJBaseGameLayer *pl, PlayerObject *player,
 
         phys::propellPlayer(player, 0.8, false, 10);
         phys::flipGravity(player, !isFacingDown);
-        player->m_padRingRelated = true;
+        player->m_ringJumpedSincePress = true;
       }
       break;
     }
@@ -577,12 +577,12 @@ void collisionCheckObjects(GJBaseGameLayer *pl, PlayerObject *player,
         ForceBlockGameObject *forceBlock = (ForceBlockGameObject *)object;
         int forceID = forceBlock->m_forceID;
         if (forceID > 0) {
-          if (player->m_jumpPadRelated.count(forceID)) {
-            if (player->m_jumpPadRelated.at(forceID)) {
+          if (player->m_touchedForceIds.count(forceID)) {
+            if (player->m_touchedForceIds.at(forceID)) {
               break;
             }
           }
-          player->m_jumpPadRelated.insert({forceID, true});
+          player->m_touchedForceIds.insert({forceID, true});
         }
 
         // void* fnPtr = reinterpret_cast<void*>(geode::base::get()

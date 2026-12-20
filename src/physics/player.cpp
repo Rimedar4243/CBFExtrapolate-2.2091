@@ -13,7 +13,7 @@ void startDashing(PlayerObject *player, DashRingObject *ring) {
   player->m_isDashing = true;
   player->m_lastLandTime = 0.;
   player->m_isRotating = false;
-  player->m_isBallRotating2 = false;
+  player->m_ballSpinning = false;
   player->m_isBallRotating = false;
   player->m_rotationSpeed = 0.;
 
@@ -201,14 +201,14 @@ void ringJump(PlayerObject *player, RingObject *ring) {
   if (!ring)
     return;
 
-  if (player->m_ringRelatedSet.count(ring->m_uniqueID))
+  if (player->m_usedRings.count(ring->m_uniqueID))
     return;
 
   bool isCustomOrTeleportRing =
       (ring->m_objectType == GameObjectType::CustomRing) ||
       (ring->m_objectType == GameObjectType::TeleportOrb);
 
-  if (!player->m_stateRingJump2)
+  if (!player->m_statePreJump)
     return;
   if (player->m_isDashing)
     return;
@@ -231,9 +231,9 @@ void ringJump(PlayerObject *player, RingObject *ring) {
     player->reversePlayer(ring);
   }
 
-  player->m_ringJumpRelated = true;
+  player->m_usedRingThisStep = true;
 
-  player->m_ringRelatedSet.insert(ring->m_uniqueID);
+  player->m_usedRings.insert(ring->m_uniqueID);
 
   // omitting event triggering; we don't want that to happen here methinks
 
@@ -247,7 +247,7 @@ void ringJump(PlayerObject *player, RingObject *ring) {
 
   player->m_touchingRings->removeObject(ring, true);
   if (!isCustomOrTeleportRing) {
-    player->m_padRingRelated = true;
+    player->m_ringJumpedSincePress = true;
   }
 
   if (ring->m_objectType == GameObjectType::CustomRing) {
@@ -312,7 +312,7 @@ void ringJump(PlayerObject *player, RingObject *ring) {
 
     if (!player->m_isBall && !player->m_isLocked && !player->m_isDashing) {
       player->m_isRotating = false;
-      player->m_isBallRotating2 = false;
+      player->m_ballSpinning = false;
       player->m_isBallRotating = false;
       player->m_rotationSpeed = 0.0;
       player->runNormalRotation(0, 1.0);
@@ -328,8 +328,8 @@ void ringJump(PlayerObject *player, RingObject *ring) {
     return;
   }
 
-  player->m_maybeIsBoosted = true;
-  player->m_isOnGround2 = false;
+  player->m_isRising = true;
+  player->m_touchingGround = false;
   player->m_isOnGround = false;
   float gravity = 1.0;
   if (player->m_vehicleSize != 1.0) {
@@ -394,7 +394,7 @@ void ringJump(PlayerObject *player, RingObject *ring) {
 
   if (!player->m_isBall && !player->m_isLocked && !player->m_isDashing) {
     player->m_isRotating = false;
-    player->m_isBallRotating2 = false;
+    player->m_ballSpinning = false;
     player->m_isBallRotating = false;
     player->m_rotationSpeed = 0.0;
 #ifdef GEODE_IS_WINDOWS
@@ -480,7 +480,7 @@ void updateJump(PlayerObject *player, float dt) {
 
   float slopeAngleAbs = fabs(player->m_slopeAngleRadians * 57.29578);
   if (player->m_isPlatformer && player->m_isOnSlope && slopeAngleAbs >= 80.0 &&
-      player->m_currentSlope->m_unk4F8) {
+      player->m_currentSlope->m_useTextureRectForSelection) {
     player->m_isOnGround = false;
   }
 
@@ -599,7 +599,7 @@ void updateJump(PlayerObject *player, float dt) {
                  player->m_yVelocity;
       player->setYVelocity(velocity, 0);
       if (player->m_jumpBuffered) {
-        player->m_isOnGround2 = false;
+        player->m_touchingGround = false;
       }
     } else if (player->m_isShip) {
       float something = 0.8;
@@ -623,7 +623,7 @@ void updateJump(PlayerObject *player, float dt) {
               0);
 
           if (phys::playerIsFalling(player)) {
-            player->m_maybeIsBoosted = false;
+            player->m_isRising = false;
           }
 
           goto end;
@@ -646,7 +646,7 @@ void updateJump(PlayerObject *player, float dt) {
                              0);
 
         if (phys::playerIsFalling(player)) {
-          player->m_maybeIsBoosted = false;
+          player->m_isRising = false;
         }
 
         goto end;
@@ -673,7 +673,7 @@ void updateJump(PlayerObject *player, float dt) {
               0);
 
           if (phys::playerIsFalling(player)) {
-            player->m_maybeIsBoosted = false;
+            player->m_isRising = false;
           }
 
           goto end;
@@ -707,7 +707,7 @@ void updateJump(PlayerObject *player, float dt) {
                            0);
 
       if (phys::playerIsFalling(player)) {
-        player->m_maybeIsBoosted = false;
+        player->m_isRising = false;
       }
 
       goto end;
@@ -730,7 +730,7 @@ void updateJump(PlayerObject *player, float dt) {
     }
 
     if (phys::playerIsFalling(player)) {
-      player->m_maybeIsBoosted = false;
+      player->m_isRising = false;
     }
 
     player->m_wasJumpBuffered = player->m_jumpBuffered;
@@ -751,7 +751,7 @@ void playerUpdate(PlayerObject *player, float /* dt */) {
     return; // :3
 
   player->m_lastPosition = player->getPosition();
-  player->m_yVelocityRelated3 = 0.0;
+  player->m_diagonalYStep = 0.0;
 
   // TODO!!!!
 }
@@ -793,7 +793,7 @@ void toggleFlyMode(PlayerObject *player, bool isFly) {
   player->m_rotationSpeed = 0.0;
   player->m_yVelocity = player->m_yVelocity * 0.5;
   player->setRotation(0.0);
-  player->m_isOnGround2 = false;
+  player->m_touchingGround = false;
   player->m_isOnGround = false;
   player->m_shouldTryPlacingCheckpoint = false;
 }
