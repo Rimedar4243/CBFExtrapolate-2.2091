@@ -1,5 +1,6 @@
 # 2.5.4
 - Smooth frame pacing and icon rotation extrapolation are now always on; their two settings were removed. "Soft Toggle" still turns the whole mod off
+- The update notice in the main menu and its one-click install are back, with the "Check for Updates" setting
 
 # 2.5.3
 - Removed the update notice and one-click install added in 2.5.2, with its setting; the mod no longer contacts GitHub. New versions are installed by hand

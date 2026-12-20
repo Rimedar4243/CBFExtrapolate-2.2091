@@ -36,6 +36,12 @@
 			"type": "bool",
 			"default": false
 		},
+		"check-updates": {
+			"name": "Check for Updates",
+			"description": "Asks GitHub once per game start whether a newer release of this fork exists and offers to install it from the main menu. Nothing is installed without your click.",
+			"type": "bool",
+			"default": true
+		},
 		"wine-cbf-workaround": {
 			"name": "Wine CBF Workaround",
 			"description": "Read the input CBF's Linux helper captures (its Wine workaround path) so early clicks show in the frame being drawn. Requires Click Between Frames v1.5.0.",
