@@ -1,4 +1,4 @@
-# 2.5.201
+# 2.5.3
 - Removed the update notice and one-click install added in 2.5.2, with its setting; the mod no longer contacts GitHub. New versions are installed by hand
 - The GitHub link on the mod page now opens this fork
 
