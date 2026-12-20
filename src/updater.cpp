@@ -124,6 +124,14 @@ Result<> install(web::WebResponse const &response, Release const &release) {
   return Ok();
 }
 
+// "v2.5.2 -> v2.5.4": the version running in this game, then the new one. The
+// arrow is plain ASCII because the game's fonts may not have a real one.
+std::string versionChange(Release const &release) {
+  return fmt::format("<cy>{}</c> -> <cg>{}</c>",
+                     Mod::get()->getVersion().toVString(),
+                     release.version.toVString());
+}
+
 void onDownloaded(MenuLayer *menu, web::WebResponse const &response,
                   Release const &release) {
   if (auto res = install(response, release); !res) {
@@ -137,9 +145,9 @@ void onDownloaded(MenuLayer *menu, web::WebResponse const &response,
   }
   log::info("Installed update {}", release.version.toVString());
   showPopup(menu, "Updated",
-            fmt::format("CBF Extrapolate <cg>{}</c> is installed.\nIt starts "
-                        "working after a restart.",
-                        release.version.toVString()),
+            fmt::format("CBF Extrapolate\n{}\nThe new version starts after a "
+                        "restart.",
+                        versionChange(release)),
             "Later", "Restart", [] { utils::game::restart(true); });
 }
 
@@ -157,10 +165,7 @@ void onDownloaded(MenuLayer *menu, web::WebResponse const &response,
 
 void offer(MenuLayer *menu, Release const &release) {
   auto text =
-      fmt::format("CBF Extrapolate <cg>{}</c> is available.\nYou have <cy>{}"
-                  "</c>.",
-                  release.version.toVString(),
-                  Mod::get()->getVersion().toVString());
+      fmt::format("CBF Extrapolate\n{}", versionChange(release));
 #ifdef GEODE_IS_IOS
   // Without JIT, iOS only loads binaries that were signed beforehand.
   showPopup(menu, "Update available", text, "Later", "Open page",
