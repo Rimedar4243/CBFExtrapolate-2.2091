@@ -21,7 +21,7 @@ void flipGravityInner(PlayerObject *player, bool gravity) {
   player->m_collidedTopMinY = 0.;
   player->m_unkA29 = false;
   if (player->m_wasOnSlope || player->m_isOnSlope) {
-    player->m_slopeFlipGravityRelated = !player->m_slopeFlipGravityRelated;
+    player->m_slopeIsDownhill = !player->m_slopeIsDownhill;
   }
 
   player->m_collisionLogTop->removeAllObjects();
@@ -29,8 +29,8 @@ void flipGravityInner(PlayerObject *player, bool gravity) {
   player->m_collisionLogLeft->removeAllObjects();
   player->m_collisionLogRight->removeAllObjects();
 
-  player->m_unk50C = -1;
-  player->m_unk510 = -1;
+  player->m_prevCollisionBottom = -1;
+  player->m_prevCollisionTop = -1;
   player->m_lastCollisionBottom = -1;
   player->m_lastCollisionTop = -1;
   player->m_lastCollisionLeft = -1;
@@ -41,7 +41,7 @@ void flipGravityInner(PlayerObject *player, bool gravity) {
   if (player->m_isBall) {
     player->m_isRotating = false;
     player->m_isBallRotating = false;
-    player->m_isBallRotating2 = false;
+    player->m_ballSpinning = false;
     player->m_rotationSpeed = 0.;
     player->runBallRotation2();
   }
@@ -54,7 +54,7 @@ void flipGravity(PlayerObject *player, bool gravity) {
   auto &gameState = GJBaseGameLayer::get()->m_gameState;
 
   flipGravityInner(player, gravity);
-  if (Bot::get()->trajectory().isFakePlayer(player) && !gameState.m_unkBool31 &&
+  if (Bot::get()->trajectory().isFakePlayer(player) && !gameState.m_unlinkDualGravity &&
       gameState.m_isDualMode &&
       !GJBaseGameLayer::get()->m_levelSettings->m_twoPlayerMode) {
     auto p1 = player;
@@ -70,8 +70,8 @@ void flipGravity(PlayerObject *player, bool gravity) {
 }
 
 void propellPlayer(PlayerObject *player, float force, bool, int) {
-  player->m_maybeIsBoosted = true;
-  player->m_isOnGround2 = false;
+  player->m_isRising = true;
+  player->m_touchingGround = false;
   player->m_isOnGround = false;
   player->m_isOnSlope = false;
   player->m_wasOnSlope = false;
@@ -88,7 +88,7 @@ void propellPlayer(PlayerObject *player, float force, bool, int) {
   if (!player->m_isLocked && !player->m_isDashing) {
     player->m_isRotating = false;
     player->m_isBallRotating = false;
-    player->m_isBallRotating2 = false;
+    player->m_ballSpinning = false;
     player->m_rotationSpeed = 0.;
 
     if (!player->m_isBall) {

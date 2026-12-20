@@ -1,4 +1,6 @@
 #include "bot/bot.hpp"
+#include "gamestate-snapshot.hpp"
+#include "linux-workaround/early-input.hpp"
 #include "physics/collisions.hpp"
 #include "physics/gjbasegamelayer.hpp"
 #include "physics/player.hpp"
@@ -15,24 +17,422 @@
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/PlayerObject.hpp>
 #include <Geode/modify/RingObject.hpp>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <optional>
+#include <unordered_map>
+#include <vector>
 
 using namespace geode::prelude;
 
 static bool g_softToggle = false;
 static bool g_extrapolating = false;
+static bool g_smoothPacing = true;
+static bool g_rotationExtrapolation = true;
 
-static bool g_cbfSoftToggle = false;
+static constexpr double kMaxPredictSeconds = 1.0;
+// Plausibility bound for the extrapolated camera move, on top of twice what
+// the drawn players moved: fast camera tweens stay well inside it, a camera
+// that jumps on its own (teleport snap, bad state) does not.
+static constexpr double kMaxCameraSpeed = 6000.0; // units per update-second
+static constexpr double kCameraSlack = 5.0;       // units
+static constexpr double kPhysicsTps = 240.0;
 
 $on_mod(Loaded) {
   g_softToggle = Mod::get()->getSettingValue<bool>("soft-toggle");
-  listenForSettingChanges<bool>("soft-toggle",
-                                [](bool value) { g_softToggle = value; });
+  (void)listenForSettingChanges<bool>(
+      "soft-toggle", [](bool value) { g_softToggle = value; });
 
-  if (auto m = Loader::get()->getLoadedMod("syzzi.click_between_frames")) {
-    g_cbfSoftToggle = m->getSettingValue<bool>("soft-toggle");
-    listenForSettingChanges<bool>(
-        "soft-toggle", [](bool value) { g_cbfSoftToggle = value; }, m);
+  g_smoothPacing = Mod::get()->getSettingValue<bool>("smooth-frame-pacing");
+  (void)listenForSettingChanges<bool>(
+      "smooth-frame-pacing", [](bool value) { g_smoothPacing = value; });
+
+  g_rotationExtrapolation =
+      Mod::get()->getSettingValue<bool>("rotation-extrapolation");
+  (void)listenForSettingChanges<bool>(
+      "rotation-extrapolation",
+      [](bool value) { g_rotationExtrapolation = value; });
+
+  earlyInputSetup();
+}
+
+// ---------------------------------------------------------------------------
+// Frame pacing
+//
+// GD runs physics in whole 240 TPS steps. On a display whose refresh rate does
+// not divide 240 (144, 165, 280, 300, 360, 540 Hz...) the number of steps per
+// frame alternates (144 Hz: 2,2,1,2,2,1...), so the simulated clock moves in
+// an uneven rhythm. GD keeps the leftover time in m_extraDelta, and sampling
+// the render at "simulated time + m_extraDelta" would be exact if the frame
+// delta were exact. It is not: the delta is a CPU timestamp difference that
+// jitters by a fair part of a millisecond even when vsync presents frames at a
+// perfectly even interval, and that jitter ends up 1:1 in the drawn position
+// and camera. At 480-540 Hz the jitter is a third of the whole frame.
+//
+// FramePacer keeps a separate presentation clock in double precision. `lock`
+// is a floating-point sub-step accumulator: presentation clock minus
+// simulated clock. Every frame it gains the presented time (a whole number of
+// display intervals) and loses exactly the time GD simulated (whole steps); a
+// phase-locked loop pulls it towards m_extraDelta so the clocks never drift
+// apart. How the interval and the interval count are found depends on the
+// display, which the pacer classifies from 240-frame windows:
+//   * GRID (fixed refresh / frame cap, window means agree within 1 %): the
+//     interval is a second-order PLL estimate and the interval count comes
+//     from the smoothed timeline, so one noisy timestamp can never be taken
+//     for a missed refresh, even at 540 Hz. Isolated missed refreshes (2+
+//     intervals) are absorbed without losing the lock.
+//   * FREE (VRR, changing caps): the interval follows the raw deltas with a
+//     slow EMA; a delta only counts as a missed refresh when it is clearly
+//     longer (1.75x) than one interval.
+//   * Irregular timing (uncapped, no vsync) is told apart from timestamp noise
+//     by the frame-to-frame correlation of the deltas: timestamp noise makes
+//     consecutive deltas anti-correlated (about -0.5), real variation does
+//     not. Then there is nothing to smooth and the drawn clock follows
+//     m_extraDelta, exactly like the original formula.
+// Switching between the smoothed clock and m_extraDelta blends over a few
+// frames, so the drawn clock never jumps. `phase` is that output; the render
+// is sampled at simulated time + phase + one display interval.
+//
+// Only what is drawn uses it. Physics, hitboxes and input processing never
+// read any of this.
+// ---------------------------------------------------------------------------
+struct FramePacer {
+  static constexpr double kGridTolerance = 0.35; // of one interval
+  static constexpr double kIntervalGain = 0.05;  // FREE: interval EMA
+  static constexpr double kPhaseGain = 0.1;      // phase-lock loop gain
+  static constexpr double kPeriodGain = 0.01;    // GRID: interval correction
+  static constexpr double kFreePeriodGain = 0.04; // FREE: interval correction
+  static constexpr double kHitchFactor = 1.75;   // FREE: missed refresh
+  static constexpr double kOutputBlend = 0.25;   // output re-converges
+  static constexpr double kStableRel = 0.01;     // window means agree -> GRID
+  static constexpr double kDriftRel = 0.03;      // window means drift -> FREE
+  static constexpr double kNoiseCorr = -0.25;    // regular below this
+  static constexpr double kNoiseHysteresis = 0.1;
+  static constexpr double kQuietDeviation = 0.02; // of one interval
+  static constexpr double kTimeScaleGain = 0.05; // time scale EMA
+  static constexpr int kWarmup = 8;              // deltas averaged first
+  static constexpr int kWindow = 240;            // frames per window
+  static constexpr int kEarlyVerdict = 60;       // first regularity verdict
+  static constexpr int kOffGridReset = 6;        // frames before re-seeding
+  static constexpr int kMultipleRun = 16;        // same multiple -> new rate
+  static constexpr int kTimeScaleWarmup = 8;     // samples before use
+  static constexpr double kMaxIntervals = 64.0;
+  static constexpr double kMaxFrameSeconds = 0.25;
+
+  bool valid = false;     // phase / dtSmooth usable by the renderer
+  double dtSmooth = 0.0;  // display interval, update-delta units
+  double phase = 0.0;     // drawn clock - simulated clock (output)
+  double lock = 0.0;      // smoothed clock - simulated clock
+  double outOffset = 0.0; // decaying output offset after a switch
+  double prevExtra = 0.0; // m_extraDelta after the previous update
+  int warm = 0;           // deltas averaged into dtSmooth so far
+  bool grid = false;      // fixed refresh detected
+  bool regular = false;   // deltas are timestamp noise around an interval
+  int offGrid = 0;        // consecutive frames off the interval grid
+  double offGridSum = 0.0;
+  int reseeds = 0;        // GRID re-locks, decays once per window
+  int multRun = 0;        // consecutive frames with the same multiple
+  double multN = 0.0;
+
+  // window statistics
+  double winSum = 0.0;
+  double winIntervals = 0.0;
+  int winFrames = 0;
+  double halfSum = 0.0; // first half of the window
+  double halfIntervals = 0.0;
+  double lastWindow = 0.0;
+  double devMean = 0.0;
+  double devPrev = 0.0;
+  double corrSum = 0.0;
+  double varSum = 0.0;
+
+  double timeScale = 1.0; // update-delta units per real second
+  int timeScaleSamples = 0;
+  double lastReal = 0.0;
+  float lastWarp = -1.f;
+
+  // The clocks jumped (level reset, resume, pause): restart the phase but
+  // keep what was learned about the display.
+  void invalidate() {
+    valid = false;
+    offGrid = 0;
+    offGridSum = 0.0;
+    multRun = 0;
+    multN = 0.0;
+    lastReal = 0.0;
+    resetWindow();
   }
+
+  // The update-delta units changed (time warp): learn everything again.
+  void forget() {
+    invalidate();
+    dtSmooth = 0.0;
+    warm = 0;
+    grid = false;
+    regular = false;
+    reseeds = 0;
+    lastWindow = 0.0;
+    devMean = 0.0;
+    devPrev = 0.0;
+    timeScale = 1.0;
+    timeScaleSamples = 0;
+  }
+
+  bool timeScaleReady() const {
+    return timeScaleSamples >= kTimeScaleWarmup && std::isfinite(timeScale) &&
+           timeScale > 0.0;
+  }
+
+  // dt: this frame's update delta. extra: m_extraDelta after GD ran its
+  // steps. quantum: one physics step. realNow: monotonic clock, seconds.
+  void advance(double dt, double extra, double quantum, double realNow) {
+    if (!std::isfinite(dt) || !std::isfinite(extra) || dt <= 0.0) {
+      return;
+    }
+
+    // update-delta units per real second (time warp aware); averaged so the
+    // per-frame noise does not move early clicks around
+    if (lastReal > 0.0) {
+      double realDt = realNow - lastReal;
+      if (realDt > 1e-5 && realDt < kMaxFrameSeconds) {
+        double ratio = dt / realDt;
+        if (std::isfinite(ratio) && ratio > 0.0) {
+          if (timeScaleSamples < 16) {
+            timeScaleSamples++;
+            timeScale += (ratio - timeScale) / timeScaleSamples;
+          } else {
+            timeScale += kTimeScaleGain * (ratio - timeScale);
+          }
+        }
+      }
+    }
+    lastReal = realNow;
+
+    if (!valid || dt > kMaxFrameSeconds || warm == 0 || dtSmooth <= 0.0) {
+      if (warm == 0 || dtSmooth <= 0.0) {
+        warm = 1;
+        dtSmooth = dt;
+      }
+      restart(extra);
+      return;
+    }
+
+    // time GD really simulated this frame (always whole steps)
+    double simulated = prevExtra + dt - extra;
+    double errPrev = prevExtra - lock;
+    prevExtra = extra;
+    bool wasRegular = regular;
+
+    if (warm < kWarmup) {
+      warm++;
+      dtSmooth += (dt - dtSmooth) / warm;
+      lock = extra;
+      offGrid = 0;
+      offGridSum = 0.0;
+    } else {
+      track(dt, extra, quantum, simulated, errPrev);
+    }
+
+    // Output: the smoothed clock, or m_extraDelta when the timing is really
+    // irregular. The offset from the active target decays, so a switch
+    // between the two blends instead of jumping.
+    double oldTarget = wasRegular ? lock : extra;
+    double newTarget = regular ? lock : extra;
+    outOffset = (oldTarget + outOffset - newTarget) * (1.0 - kOutputBlend);
+    double limit = std::max(2.0 * quantum, 1.5 * dtSmooth);
+    if (!std::isfinite(outOffset) || std::abs(outOffset) > limit) {
+      outOffset = 0.0;
+    }
+    phase = newTarget + outOffset;
+  }
+
+private:
+  void restart(double extra) {
+    lock = extra;
+    phase = extra;
+    outOffset = 0.0;
+    prevExtra = extra;
+    offGrid = 0;
+    offGridSum = 0.0;
+    valid = true;
+  }
+
+  void resetWindow() {
+    winSum = 0.0;
+    winIntervals = 0.0;
+    winFrames = 0;
+    halfSum = 0.0;
+    halfIntervals = 0.0;
+    corrSum = 0.0;
+    varSum = 0.0;
+  }
+
+  // Timestamp noise: consecutive deviations are anti-correlated. Real
+  // variation (uncapped, no vsync) is not, and must not be smoothed.
+  void judgeRegularity() {
+    double quiet = winFrames * std::pow(kQuietDeviation * dtSmooth, 2.0);
+    double corr = corrSum / std::max(varSum, 1e-30);
+    double threshold = regular ? kNoiseCorr : kNoiseCorr - kNoiseHysteresis;
+    regular = varSum < quiet || corr <= threshold;
+  }
+
+  void track(double dt, double extra, double quantum, double simulated,
+             double errPrev) {
+    // window statistics (a missed refresh counts as several intervals)
+    double rawIntervals = 1.0;
+    if (dt > kHitchFactor * dtSmooth) {
+      rawIntervals = std::round(dt / dtSmooth);
+    }
+    winSum += dt;
+    winIntervals += rawIntervals;
+    winFrames++;
+    if (winFrames == kWindow / 2) {
+      halfSum = winSum;
+      halfIntervals = winIntervals;
+    }
+    // deviation from a short local mean: slow VRR drift is removed, the
+    // frame-to-frame structure is kept
+    double devRaw = dt / rawIntervals - dtSmooth;
+    double dev = devRaw - devMean;
+    devMean += 0.2 * (devRaw - devMean);
+    corrSum += dev * devPrev;
+    varSum += dev * dev;
+    devPrev = dev;
+    if (lastWindow <= 0.0 && winFrames == kEarlyVerdict) {
+      judgeRegularity();
+    }
+
+    // Display intervals presented this frame. GRID reads them off the
+    // smoothed timeline (one timestamp of noise); FREE off the raw delta
+    // (two timestamps of noise), so it needs a clear margin.
+    double n;
+    if (grid) {
+      n = std::max(1.0, std::round((dt + errPrev) / dtSmooth));
+    } else {
+      n = rawIntervals;
+    }
+
+    // the same multiple over and over: the rate itself changed (e.g. a
+    // 144 Hz display now capped at 72), not a series of missed refreshes
+    if (n >= 2.0 && n == multN) {
+      multRun++;
+    } else if (n >= 2.0) {
+      multN = n;
+      multRun = 1;
+    } else {
+      multRun = 0;
+      multN = 0.0;
+    }
+    if (multRun >= kMultipleRun) {
+      dtSmooth *= multN;
+      n = 1.0;
+      multRun = 0;
+      multN = 0.0;
+      grid = false;
+      lastWindow = 0.0;
+    }
+
+    if (n > kMaxIntervals) {
+      // nothing like the estimate: learn the interval again
+      warm = 0;
+      dtSmooth = 0.0;
+      lock = extra;
+      grid = false;
+      valid = false;
+      return;
+    }
+
+    lock += n * dtSmooth - simulated;
+    double err = extra - lock;
+    double band = kGridTolerance * dtSmooth;
+    if (grid) {
+      if (std::abs(err) <= band) {
+        offGrid = 0;
+        offGridSum = 0.0;
+        lock += kPhaseGain * err;
+        dtSmooth += kPeriodGain * err / n;
+      } else {
+        // outliers never steer the estimate; a run of them re-locks
+        lock += kPhaseGain * std::clamp(err, -band, band);
+        offGridSum += dt / rawIntervals;
+        if (++offGrid >= kOffGridReset) {
+          double observed = offGridSum / offGrid;
+          lock = extra;
+          offGrid = 0;
+          offGridSum = 0.0;
+          reseeds += 2;
+          if (std::abs(observed - dtSmooth) > band) {
+            // the interval itself changed: take the new one at once
+            dtSmooth = observed;
+            grid = false;
+          } else if (reseeds >= 3) {
+            grid = false; // keeps failing: not a fixed grid after all
+          }
+        }
+      }
+    } else {
+      if (std::abs(dt - n * dtSmooth) <= band) {
+        dtSmooth += kIntervalGain * (dt / n - dtSmooth);
+        // second-order term: an EMA alone lags a VRR ramp, and that lag
+        // would pile up as a steady offset between drawn and game time
+        dtSmooth += kFreePeriodGain * std::clamp(err, -band, band) / n;
+        offGrid = 0;
+        offGridSum = 0.0;
+      } else {
+        // several frames in a row off the grid: the refresh rate or frame
+        // cap changed. Re-seed from their mean, not from one noisy delta.
+        offGridSum += dt;
+        if (++offGrid >= kOffGridReset) {
+          dtSmooth = offGridSum / offGrid;
+          offGrid = 0;
+          offGridSum = 0.0;
+        }
+      }
+      lock += kPhaseGain * err;
+    }
+    double limit = std::max(2.0 * quantum, 1.5 * dtSmooth);
+    if (!std::isfinite(lock) || std::abs(extra - lock) > limit) {
+      lock = extra;
+    }
+
+    if (winFrames >= kWindow) {
+      double mean = winSum / winIntervals;
+      // the two halves must agree as well: a VRR sweep can give two
+      // consecutive windows the same mean, never two flat halves
+      double first = halfSum / std::max(halfIntervals, 1.0);
+      double second =
+          (winSum - halfSum) / std::max(winIntervals - halfIntervals, 1.0);
+      double spread = std::abs(first - second) / mean;
+      judgeRegularity();
+      if (lastWindow > 0.0) {
+        double rel = std::abs(mean - lastWindow) / lastWindow;
+        if (!grid && regular && rel < kStableRel && spread < kStableRel) {
+          grid = true;
+          dtSmooth = mean;
+          reseeds = 0;
+        } else if (grid &&
+                   (rel > kDriftRel || spread > kDriftRel || !regular)) {
+          grid = false;
+        }
+      }
+      lastWindow = mean;
+      resetWindow();
+      if (reseeds > 0) {
+        reseeds--;
+      }
+    }
+  }
+};
+
+// Degrees, wrapped into (-180, 180].
+static double wrapDegrees(double deg) {
+  deg = std::fmod(deg, 360.0);
+  if (deg > 180.0)
+    deg -= 360.0;
+  else if (deg <= -180.0)
+    deg += 360.0;
+  return deg;
 }
 
 static void extrapolatePushButton(PlayerObject *player, PlayerButton button) {
@@ -57,7 +457,59 @@ struct PlayerState {
   double prog = 0;
   double tickTime = 0;
   bool isDead = false;
+
+  // icon angular velocity over the last frame's physics steps, degrees per
+  // update-delta second (used for visual rotation extrapolation only)
+  double angVel = 0.0;
+  bool angVelValid = false;
 };
+
+// Largest rotation change per frame still treated as continuous motion (more
+// means a mode switch, a snap or a respawn).
+static constexpr double kMaxRotationPerFrame = 40.0;
+// Largest rotation lead ever drawn.
+static constexpr double kMaxRotationLead = 12.0;
+
+// Modes whose icon rotation is computed by the physics steps, so it advances
+// in the same uneven per-frame rhythm as the position. Cube and ball spin
+// through CCActions that already run once per drawn frame, and the wave snaps
+// between fixed angles, so those are left alone.
+static bool hasStepDrivenRotation(PlayerObject *player) {
+  return player->m_isShip || player->m_isBird || player->m_isSwing;
+}
+
+static void sampleAngularVelocity(PlayerObject *player, PlayerState &state) {
+  if (state.steps <= 0 || state.lastDt <= 0.0f)
+    return; // nothing simulated: keep the previous estimate
+  if (!hasStepDrivenRotation(player) || player->m_isDead ||
+      player->m_isDashing) {
+    state.angVelValid = false;
+    return;
+  }
+  double simulated = static_cast<double>(state.lastDt) / 60.0;
+  double delta = wrapDegrees(player->getRotation() - state.lastRot);
+  if (!std::isfinite(delta) || std::abs(delta) > kMaxRotationPerFrame) {
+    state.angVelValid = false;
+    return;
+  }
+  double w = delta / simulated;
+  state.angVel = state.angVelValid ? state.angVel + 0.5 * (w - state.angVel) : w;
+  state.angVelValid = std::isfinite(state.angVel);
+}
+
+// Visual rotation lead for `units` update-delta seconds past the last step.
+static double rotationLead(PlayerObject *player, const PlayerState &state,
+                           double units) {
+  if (!g_rotationExtrapolation || !state.angVelValid || !(units > 0.0))
+    return 0.0;
+  if (!hasStepDrivenRotation(player) || player->m_isDead ||
+      player->m_isDashing)
+    return 0.0;
+  double lead = state.angVel * units;
+  if (!std::isfinite(lead))
+    return 0.0;
+  return std::clamp(lead, -kMaxRotationLead, kMaxRotationLead);
+}
 
 static void syncFakePlayer(PlayerObject *fake, PlayerObject *real) {
   if (!fake || !real)
@@ -76,8 +528,8 @@ static void syncFakePlayer(PlayerObject *fake, PlayerObject *real) {
 
   fake->m_yVelocity = real->m_yVelocity;
   fake->m_platformerXVelocity = real->m_platformerXVelocity;
-  fake->m_xVelocityRelated = real->m_xVelocityRelated;
-  fake->m_xVelocityRelated2 = real->m_xVelocityRelated2;
+  fake->m_platformMomentum = real->m_platformMomentum;
+  fake->m_ballRollSpeed = real->m_ballRollSpeed;
   fake->m_gravity = real->m_gravity;
   fake->m_gravityMod = real->m_gravityMod;
   fake->m_speedMultiplier = real->m_speedMultiplier;
@@ -88,9 +540,9 @@ static void syncFakePlayer(PlayerObject *fake, PlayerObject *real) {
   fake->setFlipX(real->isFlipX());
 
   fake->m_isOnGround = real->m_isOnGround;
-  fake->m_isOnGround2 = real->m_isOnGround2;
-  fake->m_isOnGround3 = real->m_isOnGround3;
-  fake->m_isOnGround4 = real->m_isOnGround4;
+  fake->m_touchingGround = real->m_touchingGround;
+  fake->m_landedSinceFlip = real->m_landedSinceFlip;
+  fake->m_wasTouchingGround = real->m_wasTouchingGround;
   fake->m_isOnSlope = real->m_isOnSlope;
   fake->m_wasOnSlope = real->m_wasOnSlope;
   fake->m_slopeRotation = real->m_slopeRotation;
@@ -102,7 +554,7 @@ static void syncFakePlayer(PlayerObject *fake, PlayerObject *real) {
   fake->m_preLastGroundObject = real->m_preLastGroundObject;
   fake->m_maybeLastGroundObject = real->m_maybeLastGroundObject;
   fake->m_collidingWithSlopeId = real->m_collidingWithSlopeId;
-  fake->m_slopeFlipGravityRelated = real->m_slopeFlipGravityRelated;
+  fake->m_slopeIsDownhill = real->m_slopeIsDownhill;
   fake->m_potentialSlopeMap = real->m_potentialSlopeMap;
 
   fake->m_collidedObject = real->m_collidedObject;
@@ -110,7 +562,7 @@ static void syncFakePlayer(PlayerObject *fake, PlayerObject *real) {
   fake->m_collidingWithRight = real->m_collidingWithRight;
   fake->m_isCollidingWithSlope = real->m_isCollidingWithSlope;
   fake->m_maybeIsColliding = real->m_maybeIsColliding;
-  fake->m_maybeTouchedBreakableBlock = real->m_maybeTouchedBreakableBlock;
+  fake->m_brokeBlockSincePress = real->m_brokeBlockSincePress;
   fake->m_touchedPad = real->m_touchedPad;
   fake->m_isGoingLeft = real->m_isGoingLeft;
   fake->m_isSideways = real->m_isSideways;
@@ -134,7 +586,7 @@ static void syncFakePlayer(PlayerObject *fake, PlayerObject *real) {
   fake->m_touchedRing = real->m_touchedRing;
   fake->m_touchedCustomRing = real->m_touchedCustomRing;
   fake->m_touchedGravityPortal = real->m_touchedGravityPortal;
-  fake->m_ringRelatedSet = real->m_ringRelatedSet;
+  fake->m_usedRings = real->m_usedRings;
   fake->m_lastActivatedPortal = real->m_lastActivatedPortal;
 
   if (fake->m_collisionLogTop)
@@ -172,7 +624,7 @@ static void syncFakePlayer(PlayerObject *fake, PlayerObject *real) {
   fake->m_stateFlipGravity = real->m_stateFlipGravity;
   fake->m_stateForce = real->m_stateForce;
   fake->m_stateForceVector = real->m_stateForceVector;
-  fake->m_jumpPadRelated = real->m_jumpPadRelated;
+  fake->m_touchedForceIds = real->m_touchedForceIds;
 
   fake->m_dashX = real->m_dashX;
   fake->m_dashY = real->m_dashY;
@@ -404,6 +856,8 @@ class $modify(MyBGL, GJBaseGameLayer) {
     PlayerObject *m_fakePlayer2 = nullptr;
     bool m_enableSolidCollisions = true;
     double m_teleportYOffset = 0.0;
+    double m_frameDt = 0.0;
+    FramePacer m_pacer;
 
     ~Fields() {
       cleanUpFakePlayer(m_fakePlayer1);
@@ -452,7 +906,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
   }
 
   void collisionCheckObjects(PlayerObject *player,
-                             gd::vector<GameObject *> *objects, int length,
+                             std::vector<GameObject *> *objects, int length,
                              float dt) {
     if (g_softToggle) {
       GJBaseGameLayer::collisionCheckObjects(player, objects, length, dt);
@@ -477,14 +931,84 @@ class $modify(MyBGL, GJBaseGameLayer) {
     GJBaseGameLayer::toggleFlipped(flip, noEffects);
   }
 
+  // Defence in depth. The visual pass runs GD's own PlayerObject::update,
+  // checkCollisions and updateCamera on the fake players / camera; none of
+  // them should reach these, but if a GD code path ever does, the visual pass
+  // must not collect, destroy, spawn, toggle, count or fire anything in the
+  // real level. g_extrapolating is only ever set inside visit().
+  void gameEventTriggered(GJGameEvent event, int material, int playerID) {
+    if (g_extrapolating && !g_softToggle) {
+      return;
+    }
+    GJBaseGameLayer::gameEventTriggered(event, material, playerID);
+  }
+
+  void spawnGroup(int group, bool ordered, double delay,
+                  std::vector<int> const &remapKeys, int triggerID,
+                  int controlID) {
+    if (g_extrapolating && !g_softToggle) {
+      return;
+    }
+    GJBaseGameLayer::spawnGroup(group, ordered, delay, remapKeys, triggerID,
+                                controlID);
+  }
+
+  void toggleGroupTriggered(int group, bool activate,
+                            std::vector<int> const &remapKeys, int triggerID,
+                            int controlID) {
+    if (g_extrapolating && !g_softToggle) {
+      return;
+    }
+    GJBaseGameLayer::toggleGroupTriggered(group, activate, remapKeys,
+                                          triggerID, controlID);
+  }
+
+  void destroyObject(GameObject *object) {
+    if (g_extrapolating && !g_softToggle) {
+      return;
+    }
+    GJBaseGameLayer::destroyObject(object);
+  }
+
+  void pickupItem(EffectGameObject *object) {
+    if (g_extrapolating && !g_softToggle) {
+      return;
+    }
+    GJBaseGameLayer::pickupItem(object);
+  }
+
+  void activateItemEditTrigger(ItemTriggerGameObject *object) {
+    if (g_extrapolating && !g_softToggle) {
+      return;
+    }
+    GJBaseGameLayer::activateItemEditTrigger(object);
+  }
+
+  // One physics step, in update-delta seconds (GD runs 240 steps per second,
+  // fewer when time warp is below 1).
+  double stepQuantum() {
+    double timeWarp =
+        std::isfinite(m_gameState.m_timeWarp) ? m_gameState.m_timeWarp : 1.0;
+    if (timeWarp <= 0.0) {
+      timeWarp = 1.0;
+    }
+    return std::min(timeWarp, 1.0) / kPhysicsTps;
+  }
+
   void update(float dt) override {
+    m_fields->m_frameDt = dt;
     auto playLayer = geode::cast::typeinfo_cast<PlayLayer *>(this);
     bool isPlatformer = (m_player1 && m_player1->m_isPlatformer) ||
                         (m_player2 && m_player2->m_isPlatformer);
     if (g_softToggle || !playLayer || isPlatformer) {
+      m_fields->m_pacer.invalidate();
       GJBaseGameLayer::update(dt);
       return;
     }
+
+    // GD zeroes the delta while the resume timer runs: nothing is simulated
+    // and nothing should be presented either
+    bool resuming = m_resumeTimer > 0;
 
     m_fields->p1.steps = 0;
     m_fields->p2.steps = 0;
@@ -501,7 +1025,24 @@ class $modify(MyBGL, GJBaseGameLayer) {
         } else {
           state.lastSteps = 0;
         }
+        sampleAngularVelocity(player, state);
       }
+    }
+
+    // Read-only bookkeeping of what GD just did; nothing here feeds back into
+    // the game.
+    auto &pacer = m_fields->m_pacer;
+    float warp = m_gameState.m_timeWarp;
+    if (warp != pacer.lastWarp) {
+      // the update-delta units changed: the interval must be learned again
+      pacer.forget();
+      pacer.lastWarp = warp;
+    } else if (resuming) {
+      pacer.invalidate();
+    }
+    if (!resuming) {
+      pacer.advance(static_cast<double>(dt), m_extraDelta, stepQuantum(),
+                    getCurrentTimestamp());
     }
   }
 
@@ -525,6 +1066,14 @@ class $modify(MyBGL, GJBaseGameLayer) {
       return;
     }
 
+    auto hideFakePlayers = [&] {
+      if (m_fields->m_fakePlayer1)
+        m_fields->m_fakePlayer1->setVisible(false);
+      if (m_fields->m_fakePlayer2)
+        m_fields->m_fakePlayer2->setVisible(false);
+    };
+    hideFakePlayers();
+
     bool isPlatformer = (m_player1 && m_player1->m_isPlatformer) ||
                         (m_player2 && m_player2->m_isPlatformer);
 
@@ -540,13 +1089,64 @@ class $modify(MyBGL, GJBaseGameLayer) {
       return;
     }
 
-    GJGameState origGameState = m_gameState;
+    GameStateSnapshot origGameState(m_gameState);
     auto origTweenActions = m_gameState.m_tweenActions;
     auto origCameraOffset = m_gameState.m_cameraOffset;
     auto origCameraZoom = m_gameState.m_cameraZoom;
     auto origCameraAngle = m_gameState.m_cameraAngle;
     auto origCameraPosition = m_gameState.m_cameraPosition;
     bool origResetActiveObjects = m_resetActiveObjects;
+
+    // The fake players' collision pass (phys::collisionCheckObjects) uses the
+    // layer's shared collision scratch buffers. They belong to the real
+    // simulation, so their bookkeeping is put back exactly as it was.
+    // (a few hundred pointers at most, copied whole so even the slots past the
+    // used count are byte-for-byte what the real step left)
+    int origSolidCount = m_solidCollisionObjectsCount;
+    int origSolidIndex = m_solidCollisionObjectsIndex;
+    std::vector<GameObject *> origSolidObjects = m_solidCollisionObjects;
+    int origHazardCount = m_hazardCollisionObjectsCount;
+    int origHazardIndex = m_hazardCollisionObjectsIndex;
+    std::vector<GameObject *> origHazardObjects = m_hazardCollisionObjects;
+    // The extrapolated camera update may recompute the camera box in place.
+    // OBB2D is a CCNode, so only its plain geometry fields are copied (copying
+    // the node itself would duplicate ref-counted pointers).
+    struct CameraObbState {
+      std::array<CCPoint, 4> corners;
+      std::array<CCPoint, 4> positions;
+      std::array<CCPoint, 4> edges;
+      std::array<double, 2> projections;
+      CCPoint center;
+    };
+    std::optional<CameraObbState> origCameraObb;
+    if (m_cameraObb2) {
+      origCameraObb = CameraObbState{
+          m_cameraObb2->m_corners, m_cameraObb2->m_positions,
+          m_cameraObb2->m_edges, m_cameraObb2->m_projections,
+          m_cameraObb2->m_center};
+    }
+    OBB2D *cameraObbNode = m_cameraObb2;
+
+    // Undoes every write the visual simulation can make to state that the
+    // real 240 TPS simulation reads: the whole game state, the shared
+    // collision buffers and the camera box. Idempotent, so it is safe to run
+    // both before the draw and after it.
+    auto restoreSimulationState = [&]() {
+      origGameState.restore(m_gameState);
+      m_solidCollisionObjectsCount = origSolidCount;
+      m_solidCollisionObjectsIndex = origSolidIndex;
+      m_solidCollisionObjects = origSolidObjects;
+      m_hazardCollisionObjectsCount = origHazardCount;
+      m_hazardCollisionObjectsIndex = origHazardIndex;
+      m_hazardCollisionObjects = origHazardObjects;
+      if (origCameraObb && m_cameraObb2 == cameraObbNode) {
+        m_cameraObb2->m_corners = origCameraObb->corners;
+        m_cameraObb2->m_positions = origCameraObb->positions;
+        m_cameraObb2->m_edges = origCameraObb->edges;
+        m_cameraObb2->m_projections = origCameraObb->projections;
+        m_cameraObb2->m_center = origCameraObb->center;
+      }
+    };
 
     bool hasCBF = !g_cbfSoftToggle || m_clickBetweenSteps;
 
@@ -661,6 +1261,70 @@ class $modify(MyBGL, GJBaseGameLayer) {
     float xSign = (hasObj && m_objectLayer->getScaleX() < 0) ? -1 : 1;
     bool dead = m_playerDied;
 
+    auto &pacer = m_fields->m_pacer;
+    bool usePacer = g_smoothPacing && pacer.valid;
+
+    // How far the render sample sits ahead of the last executed physics step,
+    // in update-delta seconds: the unsimulated remainder of the clock plus one
+    // display interval (the frame is on screen about one interval later).
+    // With the pacer both parts come from the even presentation clock instead
+    // of this frame's jittery CPU delta (see FramePacer).
+    double advanceCache = -1.0;
+    auto renderAdvanceSeconds = [&]() -> double {
+      if (m_resumeTimer > 0) {
+        return 0.0;
+      }
+      if (advanceCache >= 0.0) {
+        return advanceCache;
+      }
+      double quantum = stepQuantum();
+      double advance;
+      if (usePacer) {
+        advance = pacer.phase + std::max(pacer.dtSmooth, 0.5 * quantum);
+      } else {
+        double frameDt = m_fields->m_frameDt;
+        if (!std::isfinite(frameDt) || frameDt < 0.0) {
+          frameDt = 0.0;
+        }
+        advance = m_extraDelta + std::max(frameDt, 0.5 * quantum);
+      }
+      if (!std::isfinite(advance) || advance < 0.0) {
+        advance = 0.0;
+      } else if (advance > kMaxPredictSeconds) {
+        advance = kMaxPredictSeconds;
+      }
+      advanceCache = advance;
+      return advance;
+    };
+
+    // early-click window, in the same units as renderAdvanceSeconds() / timeScale.
+    auto renderStepSeconds = [&](double timeScale) -> double {
+      double step = stepQuantum() / timeScale;
+      return std::max(step, renderAdvanceSeconds() / timeScale);
+    };
+
+    // Update-delta seconds per real second, used to place timestamped clicks
+    // inside the extrapolated window. The per-frame estimate swings with the
+    // 1/2-step rhythm on non-240-divisible refresh rates; the pacer's long
+    // average does not.
+    auto resolveTimeScale = [&](const PlayerState &state) -> double {
+      if (usePacer && pacer.timeScaleReady()) {
+        return pacer.timeScale;
+      }
+      double timeScale = m_gameState.m_timeWarp;
+      if (state.prevTime > 0.0001 && state.lastTime > state.prevTime &&
+          state.lastDt > 0.0001f) {
+        double diff = state.lastTime - state.prevTime;
+        if (diff > 0.001) {
+          timeScale = (state.lastDt / 60.0f) / diff;
+        }
+      }
+      if (!std::isfinite(timeScale) || timeScale <= 0.0) {
+        timeScale = 1.0;
+      }
+      return timeScale;
+    };
+
     auto extrapolatePlayer =
         [&](PlayerObject *player, PlayerState &state,
             const std::vector<PlayerButtonCommand> &pendingClicks,
@@ -693,70 +1357,71 @@ class $modify(MyBGL, GJBaseGameLayer) {
           double targetTime = state.lastTime + dtSeconds;
           state.isDead = false;
 
-          auto updatePlayerSubstepped = [&](double dtFrames) {
-            double remaining = dtFrames;
-            double stepSize = 0.25;
-
-            while (remaining > 0.0) {
-              double currentStep = std::min(remaining, stepSize);
-              float delta = static_cast<float>(currentStep);
-
-              m_fields->m_enableSolidCollisions = true;
-
-              player->m_playEffects = false;
-
-              if (player->m_collisionLogTop)
-                player->m_collisionLogTop->removeAllObjects();
-              if (player->m_collisionLogBottom)
-                player->m_collisionLogBottom->removeAllObjects();
-              if (player->m_collisionLogLeft)
-                player->m_collisionLogLeft->removeAllObjects();
-              if (player->m_collisionLogRight)
-                player->m_collisionLogRight->removeAllObjects();
-
-              int origNoAutoJump = player->m_stateNoAutoJump;
-              int origDartSlide = player->m_stateDartSlide;
-              int origHitHead = player->m_stateHitHead;
-              int origFlipGravity = player->m_stateFlipGravity;
-
-              player->update(delta);
-
-              player->m_stateNoAutoJump = origNoAutoJump;
-              player->m_stateDartSlide = origDartSlide;
-              player->m_stateHitHead = origHitHead;
-              player->m_stateFlipGravity = origFlipGravity;
-
-              float yBefore = player->getPositionY();
-              double yVelBefore = player->m_yVelocity;
-              m_fields->m_teleportYOffset = 0.0;
-
-              this->checkCollisions(player, delta, true);
-              phys::checkSpawnObjects(this, player);
-              if (!player->m_isOnSlope && player->m_stateDartSlide <= 0) {
-                float yAfter = player->getPositionY();
-                float pushOutY = yAfter - yBefore - m_fields->m_teleportYOffset;
-
-                if (player->m_lastCollisionLeft > 0 ||
-                    player->m_lastCollisionRight > 0) {
-                  if (pushOutY > 0.01f && yVelBefore > 0.05) {
-                    float targetY = yBefore + m_fields->m_teleportYOffset;
-                    player->setPositionY(targetY);
-                    player->m_position.y = targetY;
-                    player->m_yVelocity = yVelBefore;
-                  } else if (pushOutY < -0.01f && yVelBefore < -0.05) {
-                    float targetY = yBefore + m_fields->m_teleportYOffset;
-                    player->setPositionY(targetY);
-                    player->m_position.y = targetY;
-                    player->m_yVelocity = yVelBefore;
-                  }
-                }
-              }
-
-              player->m_isDead = false;
-              remaining -= currentStep;
-            }
+          auto updatePlayerStep = [&](double dtFrames) {
+            float delta = static_cast<float>(dtFrames);
 
             m_fields->m_enableSolidCollisions = true;
+
+            player->m_playEffects = false;
+
+            if (player->m_collisionLogTop)
+              player->m_collisionLogTop->removeAllObjects();
+            if (player->m_collisionLogBottom)
+              player->m_collisionLogBottom->removeAllObjects();
+            if (player->m_collisionLogLeft)
+              player->m_collisionLogLeft->removeAllObjects();
+            if (player->m_collisionLogRight)
+              player->m_collisionLogRight->removeAllObjects();
+
+            int origNoAutoJump = player->m_stateNoAutoJump;
+            int origDartSlide = player->m_stateDartSlide;
+            int origHitHead = player->m_stateHitHead;
+            int origFlipGravity = player->m_stateFlipGravity;
+
+            player->update(delta);
+
+            player->m_stateNoAutoJump = origNoAutoJump;
+            player->m_stateDartSlide = origDartSlide;
+            player->m_stateHitHead = origHitHead;
+            player->m_stateFlipGravity = origFlipGravity;
+
+            float yBefore = player->getPositionY();
+            double yVelBefore = player->m_yVelocity;
+            m_fields->m_teleportYOffset = 0.0;
+
+            this->checkCollisions(player, delta, true);
+            phys::checkSpawnObjects(this, player);
+            if (!player->m_isOnSlope && player->m_stateDartSlide <= 0) {
+              float yAfter = player->getPositionY();
+              float pushOutY = yAfter - yBefore - m_fields->m_teleportYOffset;
+
+              if (player->m_lastCollisionLeft > 0 ||
+                  player->m_lastCollisionRight > 0) {
+                if (pushOutY > 0.01f && yVelBefore > 0.05) {
+                  float targetY = yBefore + m_fields->m_teleportYOffset;
+                  player->setPositionY(targetY);
+                  player->m_position.y = targetY;
+                  player->m_yVelocity = yVelBefore;
+                } else if (pushOutY < -0.01f && yVelBefore < -0.05) {
+                  float targetY = yBefore + m_fields->m_teleportYOffset;
+                  player->setPositionY(targetY);
+                  player->m_position.y = targetY;
+                  player->m_yVelocity = yVelBefore;
+                }
+              }
+            }
+
+            player->m_isDead = false;
+          };
+
+          auto updatePlayerSubstepped = [&](double dtFrames) {
+            constexpr double kStepFrames = 0.25;
+            double remaining = dtFrames;
+            while (remaining > 1e-9) {
+              double chunk = std::min(remaining, kStepFrames);
+              updatePlayerStep(chunk);
+              remaining -= chunk;
+            }
           };
 
           for (const auto &cmd : sortedClicks) {
@@ -788,184 +1453,110 @@ class $modify(MyBGL, GJBaseGameLayer) {
           g_extrapolating = false;
         };
 
-    if (hasP1 && m_fields->m_fakePlayer1) {
-      auto &state = m_fields->p1;
-      if (state.lastTime != 0 && !dead) {
-        double tCurrent = getCurrentTimestamp();
-        double timeScale = m_gameState.m_timeWarp;
-        if (state.prevTime > 0.0001 && state.lastTime > state.prevTime &&
-            state.lastDt > 0.0001f) {
-          double diff = state.lastTime - state.prevTime;
-          if (diff > 0.001) {
-            timeScale = (state.lastDt / 60.0f) / diff;
-          }
-        }
-        if (!std::isfinite(timeScale) || timeScale <= 0.0) {
-          timeScale = 1.0;
-        }
-        double dtSeconds = tCurrent - state.lastTime;
-        if (dtSeconds < 0.0) {
-          dtSeconds = 0.0;
-        }
-        double maxDtSeconds = (0.25 / 60.0) / timeScale;
-        if (dtSeconds > maxDtSeconds) {
-          dtSeconds = maxDtSeconds;
-        }
-        double tCurrentClamped = state.lastTime + dtSeconds;
+    // both rotation axes are kept: restoring through setRotation() would
+    // overwrite rotationY with rotationX if they ever differ
+    float origP1RotX = 0.f;
+    float origP1RotY = 0.f;
+    float origP2RotX = 0.f;
+    float origP2RotY = 0.f;
+    bool rotatedP1 = false;
+    bool rotatedP2 = false;
 
-        if (dtSeconds >= 0.0 && dtSeconds < 2.0) {
-          std::vector<PlayerButtonCommand> pendingClicks;
-          if (hasCBF) {
-            bool isTwoPlayer =
-                m_levelSettings && m_levelSettings->m_twoPlayerMode;
-            for (const auto &cmd : m_queuedButtons) {
-              bool isTarget = !cmd.m_isPlayer2 || !isTwoPlayer;
-              if (isTarget && cmd.m_timestamp > state.lastTime &&
-                  cmd.m_timestamp <= tCurrentClamped) {
-                pendingClicks.push_back(cmd);
-              }
+    // Shared by P1 and P2; only the click filter differs.
+    auto extrapolateRealPlayer = [&](bool isP2) {
+      PlayerObject *real = isP2 ? m_player2 : m_player1;
+      PlayerObject *fake =
+          isP2 ? m_fields->m_fakePlayer2 : m_fields->m_fakePlayer1;
+      auto &state = isP2 ? m_fields->p2 : m_fields->p1;
+      if (state.lastTime == 0 || dead) {
+        return;
+      }
+
+      double timeScale = resolveTimeScale(state);
+      double dtSeconds = renderAdvanceSeconds() / timeScale;
+      double tCurrentClamped = state.lastTime + dtSeconds;
+
+      if (!(dtSeconds >= 0.0 && dtSeconds < 2.0)) {
+        return;
+      }
+
+      std::vector<PlayerButtonCommand> pendingClicks;
+      if (hasCBF) {
+        bool isTwoPlayer = m_levelSettings && m_levelSettings->m_twoPlayerMode;
+        if (!collectEarlyClicks(pendingClicks, tCurrentClamped, state.lastTime,
+                                dtSeconds, renderStepSeconds(timeScale), isP2,
+                                isTwoPlayer)) {
+          for (const auto &cmd : m_queuedButtons) {
+            bool isTarget = isP2 ? (cmd.m_isPlayer2 || !isTwoPlayer)
+                                 : (!cmd.m_isPlayer2 || !isTwoPlayer);
+            if (isTarget && cmd.m_timestamp > state.lastTime &&
+                cmd.m_timestamp <= tCurrentClamped) {
+              pendingClicks.push_back(cmd);
             }
           }
-
-          syncFakePlayer(m_fields->m_fakePlayer1, m_player1);
-
-          origP1 = m_player1->getPosition();
-          origP1Rob = m_player1->m_position;
-
-          simulatedP1 = true;
-
-          extrapolatePlayer(m_fields->m_fakePlayer1, state, pendingClicks,
-                            tCurrentClamped, timeScale);
-
-          auto fakePos = m_fields->m_fakePlayer1->getPosition();
-          auto fakeRobPos = m_fields->m_fakePlayer1->m_position;
-          if (m_player1->m_stateDartSlide > 0 && !m_player1->m_isOnSlope) {
-            fakePos.y = origP1.y;
-            fakeRobPos.y = origP1Rob.y;
-          }
-          m_player1->CCNode::setPosition(fakePos);
-          m_player1->m_position = fakeRobPos;
         }
       }
+
+      syncFakePlayer(fake, real);
+
+      CCPoint &origPos = isP2 ? origP2 : origP1;
+      CCPoint &origRob = isP2 ? origP2Rob : origP1Rob;
+      origPos = real->getPosition();
+      origRob = real->m_position;
+      (isP2 ? simulatedP2 : simulatedP1) = true;
+
+      extrapolatePlayer(fake, state, pendingClicks, tCurrentClamped, timeScale);
+
+      auto fakePos = fake->getPosition();
+      auto fakeRobPos = fake->m_position;
+      if (real->m_stateDartSlide > 0 && !real->m_isOnSlope) {
+        fakePos.y = origPos.y;
+        fakeRobPos.y = origRob.y;
+      }
+      // CCNode level: moves the drawn icon only, never PlayerObject's own
+      // setPosition (which updates the hitbox state)
+      real->CCNode::setPosition(fakePos);
+      real->m_position = fakeRobPos;
+
+      // Same treatment for the icon angle in the modes whose rotation is
+      // stepped by physics. CCSprite::setRotation skips GameObject /
+      // PlayerObject::setRotation, so the oriented hitbox is untouched.
+      double units = (tCurrentClamped - state.lastTime) * timeScale;
+      double lead = rotationLead(real, state, units);
+      if (lead != 0.0) {
+        float &origRotX = isP2 ? origP2RotX : origP1RotX;
+        float &origRotY = isP2 ? origP2RotY : origP1RotY;
+        origRotX = real->getRotationX();
+        origRotY = real->getRotationY();
+        real->CCSprite::setRotationX(origRotX + static_cast<float>(lead));
+        real->CCSprite::setRotationY(origRotY + static_cast<float>(lead));
+        (isP2 ? rotatedP2 : rotatedP1) = true;
+      }
+    };
+
+    if (hasP1 && m_fields->m_fakePlayer1) {
+      extrapolateRealPlayer(false);
+    }
+    if (hasP2 && m_fields->m_fakePlayer2 && m_gameState.m_isDualMode) {
+      extrapolateRealPlayer(true);
     }
 
-    if (hasP2 && m_fields->m_fakePlayer2 && m_gameState.m_isDualMode) {
-      auto &state = m_fields->p2;
-      if (state.lastTime != 0 && !dead) {
-        double tCurrent = getCurrentTimestamp();
-        double timeScale = m_gameState.m_timeWarp;
-        if (state.prevTime > 0.0001 && state.lastTime > state.prevTime &&
-            state.lastDt > 0.0001f) {
-          double diff = state.lastTime - state.prevTime;
-          if (diff > 0.001) {
-            timeScale = (state.lastDt / 60.0f) / diff;
-          }
-        }
-        if (!std::isfinite(timeScale) || timeScale <= 0.0) {
-          timeScale = 1.0;
-        }
-        double dtSeconds = tCurrent - state.lastTime;
-        if (dtSeconds < 0.0) {
-          dtSeconds = 0.0;
-        }
-        double maxDtSeconds = (0.25 / 60.0) / timeScale;
-        if (dtSeconds > maxDtSeconds) {
-          dtSeconds = maxDtSeconds;
-        }
-        double tCurrentClamped = state.lastTime + dtSeconds;
-
-        if (dtSeconds >= 0.0 && dtSeconds < 2.0) {
-          std::vector<PlayerButtonCommand> pendingClicks;
-          if (hasCBF) {
-            bool isTwoPlayer =
-                m_levelSettings && m_levelSettings->m_twoPlayerMode;
-            for (const auto &cmd : m_queuedButtons) {
-              bool isTarget = cmd.m_isPlayer2 || !isTwoPlayer;
-              if (isTarget && cmd.m_timestamp > state.lastTime &&
-                  cmd.m_timestamp <= tCurrentClamped) {
-                pendingClicks.push_back(cmd);
-              }
-            }
-          }
-
-          syncFakePlayer(m_fields->m_fakePlayer2, m_player2);
-
-          origP2 = m_player2->getPosition();
-          origP2Rob = m_player2->m_position;
-
-          simulatedP2 = true;
-
-          extrapolatePlayer(m_fields->m_fakePlayer2, state, pendingClicks,
-                            tCurrentClamped, timeScale);
-
-          auto fakePos = m_fields->m_fakePlayer2->getPosition();
-          auto fakeRobPos = m_fields->m_fakePlayer2->m_position;
-          if (m_player2->m_stateDartSlide > 0 && !m_player2->m_isOnSlope) {
-            fakePos.y = origP2.y;
-            fakeRobPos.y = origP2Rob.y;
-          }
-          m_player2->CCNode::setPosition(fakePos);
-          m_player2->m_position = fakeRobPos;
-        }
-      }
+    // Whatever the fake players' collision / trigger pass touched in the
+    // layer is put back before anything else runs, so the camera below starts
+    // from the real state too. Only the drawn nodes stay moved.
+    if (simulatedP1 || simulatedP2) {
+      restoreSimulationState();
     }
 
     bool cameraExtrapolated = false;
     CameraState camState;
 
-    if (hasObj && !dead && hasP1 && m_fields->p1.lastTime != 0) {
-      double tCurrent = getCurrentTimestamp();
-      double timeScale = m_gameState.m_timeWarp;
-      if (m_fields->p1.prevTime > 0.0001 &&
-          m_fields->p1.lastTime > m_fields->p1.prevTime &&
-          m_fields->p1.lastDt > 0.0001f) {
-        double diff = m_fields->p1.lastTime - m_fields->p1.prevTime;
-        if (diff > 0.001) {
-          timeScale = (m_fields->p1.lastDt / 60.0f) / diff;
-        }
-      }
-      if (!std::isfinite(timeScale) || timeScale <= 0.0) {
-        timeScale = 1.0;
-      }
-      double dtSeconds = tCurrent - m_fields->p1.lastTime;
-      if (dtSeconds < 0.0) {
-        dtSeconds = 0.0;
-      }
-      double maxDtSeconds = (0.25 / 60.0) / timeScale;
-      if (dtSeconds > maxDtSeconds) {
-        dtSeconds = maxDtSeconds;
-      }
-
-      if (dtSeconds >= 0.0 && dtSeconds < 2.0) {
-        camState = saveCameraState();
-        cameraExtrapolated = true;
-
-        double warpedDt = dtSeconds * timeScale;
-        float dtFloat = static_cast<float>(warpedDt);
-
-        gd::unordered_map<int, GJValueTween> filteredTweens;
-        for (const auto &[actionID, tween] : m_gameState.m_tweenActions) {
-          if (actionID == 1 || actionID == 2 || actionID == 7 ||
-              (actionID >= 10 && actionID <= 19) || actionID == 21 ||
-              actionID == 22) {
-            filteredTweens[actionID] = tween;
-          }
-        }
-        m_gameState.m_tweenActions = filteredTweens;
-
-        m_gameState.updateTweenActions(dtFloat);
-
-        g_extrapolating = true;
-        this->updateCamera(dtFloat);
-        g_extrapolating = false;
-      }
-    }
-
-    GJBaseGameLayer::visit();
-
-    if (cameraExtrapolated) {
+    // Puts back everything the extrapolated updateCamera() moved: the camera
+    // fields, the game state (camera tweens included) and every layer the
+    // camera drags along.
+    auto restoreCameraVisuals = [&]() {
       restoreCameraState(camState);
-      m_gameState = origGameState;
+      origGameState.restore(m_gameState);
 
       if (hasObj) {
         m_objectLayer->setPosition(origObj);
@@ -999,17 +1590,110 @@ class $modify(MyBGL, GJBaseGameLayer) {
         m_aboveShaderObjectLayer->setScaleY(origAboveShaderObjScaleY);
         m_aboveShaderObjectLayer->setRotation(origAboveShaderObjRot);
       }
+    };
+
+    // The camera follows the drawn players, so it only moves ahead when they
+    // did. Otherwise it runs ahead of an icon left at its physics position
+    // (or, in dual mode, of the one player that was not moved) and the icon
+    // visibly jumps back and forth on screen.
+    bool dualActive = hasP2 && m_gameState.m_isDualMode;
+    bool playersAhead = simulatedP1 && (!dualActive || simulatedP2);
+
+    if (hasObj && !dead && playersAhead) {
+      double advanceSeconds = renderAdvanceSeconds();
+
+      if (advanceSeconds > 0.0) {
+        camState = saveCameraState();
+        cameraExtrapolated = true;
+        CCPoint camBefore = m_gameState.m_cameraPosition;
+
+        // same smoothed advance as the players, so the camera (and the
+        // ground / background it drags along) moves with the icon instead of
+        // against it
+        double warpedDt = advanceSeconds;
+        float dtFloat = static_cast<float>(warpedDt);
+
+        std::unordered_map<int, GJValueTween> filteredTweens;
+        for (const auto &[actionID, tween] : m_gameState.m_tweenActions) {
+          if (actionID == 1 || actionID == 2 || actionID == 7 ||
+              (actionID >= 10 && actionID <= 19) || actionID == 21 ||
+              actionID == 22) {
+            filteredTweens[actionID] = tween;
+          }
+        }
+        m_gameState.m_tweenActions = filteredTweens;
+
+#ifndef GEODE_IS_IOS
+        // GJGameState::updateTweenActions has no iOS address in the 2.2091
+        // bindings yet; there the camera tweens just are not extrapolated
+        m_gameState.updateTweenActions(dtFloat);
+#endif
+
+        g_extrapolating = true;
+        this->updateCamera(dtFloat);
+        g_extrapolating = false;
+
+        // Sanity check before anything is drawn. A camera that moved much
+        // further than the icons it follows (or produced NaN) would show for
+        // one frame and snap back on the next: draw this frame with the
+        // physics camera instead.
+        CCPoint camAfter = m_gameState.m_cameraPosition;
+        double camShift = std::hypot(static_cast<double>(camAfter.x - camBefore.x),
+                                     static_cast<double>(camAfter.y - camBefore.y));
+        double playerShift = 0.0;
+        if (simulatedP1) {
+          CCPoint p = m_player1->getPosition();
+          playerShift = std::hypot(static_cast<double>(p.x - origP1.x),
+                                   static_cast<double>(p.y - origP1.y));
+        }
+        if (simulatedP2 && m_player2) {
+          CCPoint p = m_player2->getPosition();
+          playerShift =
+              std::max(playerShift,
+                       std::hypot(static_cast<double>(p.x - origP2.x),
+                                  static_cast<double>(p.y - origP2.y)));
+        }
+        double bound = 2.0 * playerShift + kMaxCameraSpeed * advanceSeconds +
+                       kCameraSlack;
+        float zoom = m_gameState.m_cameraZoom;
+        float angle = m_gameState.m_cameraAngle;
+        bool sane = std::isfinite(camAfter.x) && std::isfinite(camAfter.y) &&
+                    std::isfinite(zoom) && zoom > 0.f &&
+                    std::isfinite(angle) && std::isfinite(camShift) &&
+                    camShift <= bound;
+        if (!sane) {
+          restoreCameraVisuals();
+          cameraExtrapolated = false;
+        }
+      }
     }
 
+    hideFakePlayers();
+    GJBaseGameLayer::visit();
+
+    if (cameraExtrapolated) {
+      restoreCameraVisuals();
+    }
+    if (simulatedP1 || simulatedP2 || cameraExtrapolated) {
+      restoreSimulationState();
+    }
+
+    // put the real players back exactly as physics left them
     if (hasP1 && simulatedP1) {
       m_player1->CCNode::setPosition(origP1);
       m_player1->m_position = origP1Rob;
-
+      if (rotatedP1) {
+        m_player1->CCSprite::setRotationX(origP1RotX);
+        m_player1->CCSprite::setRotationY(origP1RotY);
+      }
     }
     if (hasP2 && simulatedP2) {
       m_player2->CCNode::setPosition(origP2);
       m_player2->m_position = origP2Rob;
-
+      if (rotatedP2) {
+        m_player2->CCSprite::setRotationX(origP2RotX);
+        m_player2->CCSprite::setRotationY(origP2RotY);
+      }
     }
 
     m_playerDied = origPlayerDied;
@@ -1125,6 +1809,15 @@ class $modify(MyPlayer, PlayerObject) {
     PlayerObject::playDeathEffect();
   }
 
+  // A fake player's jump (GD's own jump code runs in its update) must not be
+  // counted in the attempt's jump counter or the global jump statistic.
+  void incrementJumps() {
+    if (!g_softToggle && (g_extrapolating || isFakePlayer(this))) {
+      return;
+    }
+    PlayerObject::incrementJumps();
+  }
+
   void update(float dt) override {
     if (g_softToggle || m_isPlatformer) {
       PlayerObject::update(dt);
@@ -1211,9 +1904,14 @@ class $modify(MyPlayLayer, PlayLayer) {
     (void)self.setHookPriority("PlayLayer::fullReset", Priority::VeryEarly);
   }
 
-  bool init(GJGameLevel *level, bool useReplay, bool dontCreateObjects) {
-    if (!PlayLayer::init(level, useReplay, dontCreateObjects))
+  // 2.2091 dropped the `useReplay` parameter of PlayLayer::init
+  bool init(GJGameLevel *level, bool dontCreateObjects) {
+    if (!PlayLayer::init(level, dontCreateObjects))
       return false;
+
+#ifdef GEODE_IS_WINDOWS
+    refreshCbfInputBinds(); // keybinds can change between levels
+#endif
 
     return true;
   }
@@ -1223,6 +1921,8 @@ class $modify(MyPlayLayer, PlayLayer) {
     if (myGL) {
       myGL->m_fields->p1 = PlayerState();
       myGL->m_fields->p2 = PlayerState();
+      // the level clock jumps on a reset: resync the presentation clock
+      myGL->m_fields->m_pacer.invalidate();
     }
   }
 

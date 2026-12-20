@@ -1,14 +1,14 @@
 {
-	"geode": "5.9.0",
+	"geode": "6.1.0",
 	"gd": {
-		"win": "2.2081",
-		"mac": "2.2081",
-		"android": "2.2081",
-		"ios": "2.2081"
+		"win": "2.2091",
+		"mac": "2.2091",
+		"android": "2.2091",
+		"ios": "2.2091"
 	},
 	"id": "square3ang.cbfextrapolate",
 	"name": "CBF Extrapolate",
-	"version": "v2.3.6",
+	"version": "v2.5.0",
 	"developer": "square3ang",
 	"description": "Frame extrapolation for smoother rendering.",
 	"dependencies": {
@@ -35,6 +35,26 @@
 			"description": "Disables CBF Extrapolate features.",
 			"type": "bool",
 			"default": false
+		},
+		"smooth-frame-pacing": {
+			"name": "Smooth Frame Pacing",
+			"description": "Locks the extrapolation clock to your display's refresh interval, removing judder on refresh rates that do not divide 240 (144, 165, 280, 360 Hz...). Visual only: physics, hitboxes and input timing are unchanged.",
+			"type": "bool",
+			"default": true
+		},
+		"rotation-extrapolation": {
+			"name": "Rotation Extrapolation",
+			"description": "Also extrapolates the icon rotation of ship, UFO and swing modes. Visual only.",
+			"type": "bool",
+			"default": true
+		},
+		"wine-cbf-workaround": {
+			"name": "Wine CBF Workaround",
+			"description": "Read the input CBF's Linux helper captures (its Wine workaround path) so early clicks show in the frame being drawn. Requires Click Between Frames v1.5.0.",
+			"type": "bool",
+			"default": true,
+			"enable-if": "saved:cbf-1-5-0",
+			"enable-if-description": "Requires Click Between Frames v1.5.0"
 		}
 	}
 }

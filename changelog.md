@@ -1,3 +1,38 @@
+# 2.5.0
+- Ported to Geometry Dash 2.2091 and Geode SDK 6.1.0
+  - `PlayLayer::init` hook follows the new `(level, dontCreateObjects)` signature
+  - `gd::vector` / `gd::unordered_map` replaced by `std::` containers (Geode 6 dropped gnustl)
+  - Member fields renamed in the 2.2091 bindings updated (PlayerObject, GameObject, GJGameState)
+  - GJGameState snapshot uses the bindings' copy operations, with the field list as a fallback
+  - Mod state listener moved to `$on_game(Loaded)` (Geode 6 event API)
+  - Removed unused hard-coded 2.2081 function offsets
+  - Calls without an iOS address in the 2.2091 bindings are skipped on iOS
+- New frame pacer: the extrapolation clock is locked to the display's refresh interval with a double-precision sub-step accumulator, removing the rhythmic judder at refresh rates that do not divide 240 (144/165/280/300/360/540 Hz...)
+  - Tuned for 60-540 Hz: fixed refresh rates are detected and tracked on a timeline PLL, so timestamp noise is never mistaken for a missed refresh, even at 480-540 Hz
+  - VRR / changing frame caps are followed without a lasting offset between drawn and game time
+  - Truly irregular frame timing (uncapped, no vsync) is detected and falls back to the original formula
+- Early-click placement uses a long-term time scale instead of the per-frame one that swung with the 1/2-step rhythm
+- Camera extrapolation:
+  - The camera is only moved ahead when the players it follows were (both of them in dual mode), so the icon no longer jumps back and forth on screen when a player's extrapolation is skipped
+  - An extrapolated camera move that is non-finite or far larger than the drawn players' move is dropped for that frame instead of flashing for one frame
+- Icon rotation is now extrapolated for ship, UFO and swing (visual only, can be turned off)
+- New settings: "Smooth Frame Pacing" and "Rotation Extrapolation"
+- Visual-only hardening (the extrapolated draw can no longer leave anything behind in the real game):
+  - The whole game state, the layer's shared collision buffers and the camera box are restored after the fake players' pass and again after the draw, whether or not the camera was extrapolated
+  - Predicted teleports no longer write to the real portal object, no longer create empty groups in the level and no longer consume the game's random sequence (a random multi-portal destination is simply not predicted)
+  - A fake player's jump is no longer counted in the attempt's jump counter or the jump statistic
+  - Events, group spawns/toggles, pickups, item edits and object destruction are blocked while the visual pass runs
+  - The icon's two rotation axes are saved and restored separately
+
+# 2.4.0
+- PR #14 by @notregoshi:
+  - fix: resolve micro stutter at non-240-divisor refresh rates (90/100/144/165Hz) by sampling unsimulated remainder instead of CPU time
+  - feat(linux): read CBF SHM in fake player for early input fetching to fix inconsistent input delay
+- Extrapolation now predicts up to the time the frame is shown instead of only one physics step (fixes no visible extrapolation at low FPS)
+- Fixed duplicate player icons appearing with the mod enabled
+- Fixed player 2 inputs being ignored by the Wine CBF workaround
+- Fixed build on non-Windows platforms
+
 # 2.3.6
 - Fixed some levels not working correctly
 

@@ -4,22 +4,18 @@
 #include <Geode/Geode.hpp>
 
 namespace phys {
+// Read-only group lookup. Everything in phys:: runs for the fake (visual)
+// players only, so it must never create a group in the real level the way
+// GD's own getGroup does lazily: a missing group simply has no members.
 cocos2d::CCArray *getGroup(GJBaseGameLayer *pl, int groupID) {
-  // i'm too lazy to wait for geode to merge a bindings commit so yea
-
   if (groupID < 0)
     groupID = 0;
   if (groupID > 9999)
     groupID = 9999;
+  if (static_cast<size_t>(groupID) >= pl->m_groups.size())
+    return nullptr;
 
-  cocos2d::CCArray *group = pl->m_groups.at(groupID);
-  if (!group) {
-    group = cocos2d::CCArray::create();
-    pl->m_groupDict->setObject(group, groupID);
-    pl->m_groups.at(groupID) = group;
-  }
-
-  return group;
+  return pl->m_groups.at(groupID);
 }
 
 float redirectPlayerForce(PlayerObject *player, float force,
@@ -67,16 +63,20 @@ float redirectPlayerForce(PlayerObject *player, float force,
 // this function is a nightmare
 void teleportPlayer(GJBaseGameLayer *pl, TeleportPortalObject *object,
                     PlayerObject *player) {
-  if (!player) {
-    player = reinterpret_cast<PlayerObject *>(
-        reinterpret_cast<uintptr_t>(pl->m_varianceValues.data()) + 0xe5);
+  // Only ever called for a fake player. GD's own null-player path writes into
+  // the layer's memory, which a visual-only prediction must never do.
+  if (!player || !object) {
+    return;
   }
   player->m_wasTeleported = true;
 
+  // Computed locally: the portal is a real level object and must not be
+  // written to by the visual simulation.
+  float teleportYOffset = object->m_teleportYOffset;
   if (object->m_orangePortal) {
     CCPoint bluePortalStartPos = object->getStartPos();
     CCPoint orangePortalStartPos = object->m_orangePortal->getStartPos();
-    object->m_teleportYOffset = orangePortalStartPos.y - bluePortalStartPos.y;
+    teleportYOffset = orangePortalStartPos.y - bluePortalStartPos.y;
   }
 
   cocos2d::CCPoint playerPos = player->getPosition();
@@ -85,21 +85,12 @@ void teleportPlayer(GJBaseGameLayer *pl, TeleportPortalObject *object,
     int targetGroupID = object->m_targetGroupID;
     if (targetGroupID > 0) {
       cocos2d::CCArray *group = getGroup(pl, targetGroupID);
-      int groupLength = group->count();
-
-      float someFloat;
-
-      if (groupLength > 0) {
-        if (groupLength == 1) {
-          someFloat = 0.0;
-        } else {
-          someFloat = (float)rand() / (float)RAND_MAX;
-          if (someFloat == 1.0)
-            someFloat = 0.0;
-        }
-
-        destination = (TeleportPortalObject *)group->objectAtIndex(
-            (int)(someFloat * groupLength));
+      // GD picks a random member of a multi-portal group. A prediction cannot
+      // know which one, and calling rand() here would consume the game's own
+      // random sequence (and so change what real random triggers roll):
+      // only a single, unambiguous destination is predicted.
+      if (group && group->count() == 1) {
+        destination = (TeleportPortalObject *)group->objectAtIndex(0);
       }
     }
   }
@@ -111,7 +102,7 @@ void teleportPlayer(GJBaseGameLayer *pl, TeleportPortalObject *object,
     player->m_lastActivatedPortal = object;
     player->m_fallStartY = 0.0;
     if (object->m_objectID == 0x2eb) {
-      float dy = object->m_teleportYOffset;
+      float dy = teleportYOffset;
       portalPos = object->getRealPosition();
 
       destinationPos =

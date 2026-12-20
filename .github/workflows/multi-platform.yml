@@ -3,8 +3,11 @@ name: Build Geode Mod
 on:
   workflow_dispatch:
   push:
+    branches:
+      - "**"
     tags:
       - "**"
+  pull_request:
 
 jobs:
   build:
@@ -14,9 +17,11 @@ jobs:
         config:
         - name: Windows
           os: windows-latest
+          target: Win64
 
         - name: macOS
           os: macos-latest
+          target: MacOS
 
         - name: iOS
           os: macos-latest
@@ -36,11 +41,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # sdk defaults to "given": the Geode version from mod.json (6.1.0)
       - name: Build the mod
+        id: build
         uses: geode-sdk/build-geode-mod@main
         with:
           combine: true
           target: ${{ matrix.config.target }}
+
+      - name: Upload ${{ matrix.config.name }} build
+        uses: actions/upload-artifact@v4
+        with:
+          name: CBFExtrapolate-${{ matrix.config.name }}
+          path: ${{ steps.build.outputs.build-output }}
+          if-no-files-found: error
 
   package:
     name: Package builds
@@ -63,4 +77,3 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: ${{ steps.build.outputs.build-output }}/*.geode
-
