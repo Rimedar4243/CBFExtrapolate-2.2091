@@ -1,3 +1,6 @@
+# 2.5.3
+- Removed the update notice and one-click install added in 2.5.2, with its setting; the mod no longer contacts GitHub. New versions are installed by hand
+
 # 2.5.2
 - Update notice in the main menu: when a newer release of this fork is on GitHub, one click on Update downloads, verifies and installs it; a restart makes it active
   - The file is only installed if its checksum, mod id, version, GD version and platform all match; otherwise the current version is kept

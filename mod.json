@@ -8,7 +8,7 @@
 	},
 	"id": "square3ang.cbfextrapolate",
 	"name": "CBF Extrapolate",
-	"version": "v2.5.2",
+	"version": "v2.5.3",
 	"developer": "square3ang",
 	"description": "Frame extrapolation for smoother rendering.",
 	"dependencies": {
@@ -45,12 +45,6 @@
 		"rotation-extrapolation": {
 			"name": "Rotation Extrapolation",
 			"description": "Also extrapolates the icon rotation, in every game mode. Designed to be visual only.",
-			"type": "bool",
-			"default": true
-		},
-		"check-updates": {
-			"name": "Check for Updates",
-			"description": "Asks GitHub once per game start whether a newer release of this fork exists and offers to install it from the main menu. Nothing is installed without your click.",
 			"type": "bool",
 			"default": true
 		},
