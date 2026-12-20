@@ -8,7 +8,7 @@
 	},
 	"id": "square3ang.cbfextrapolate",
 	"name": "CBF Extrapolate",
-	"version": "v2.5.3",
+	"version": "v2.5.4",
 	"developer": "square3ang",
 	"description": "Frame extrapolation for smoother rendering.",
 	"dependencies": {
@@ -35,18 +35,6 @@
 			"description": "Disables CBF Extrapolate features.",
 			"type": "bool",
 			"default": false
-		},
-		"smooth-frame-pacing": {
-			"name": "Smooth Frame Pacing",
-			"description": "Locks the extrapolation clock to your display's refresh interval, removing judder on refresh rates that do not divide 240 (144, 165, 280, 360 Hz...). Designed to be visual only: it is not meant to change physics, hitboxes or input timing.",
-			"type": "bool",
-			"default": true
-		},
-		"rotation-extrapolation": {
-			"name": "Rotation Extrapolation",
-			"description": "Also extrapolates the icon rotation, in every game mode. Designed to be visual only.",
-			"type": "bool",
-			"default": true
 		},
 		"wine-cbf-workaround": {
 			"name": "Wine CBF Workaround",

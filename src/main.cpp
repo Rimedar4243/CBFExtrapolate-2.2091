@@ -28,8 +28,6 @@ using namespace geode::prelude;
 
 static bool g_softToggle = false;
 static bool g_extrapolating = false;
-static bool g_smoothPacing = true;
-static bool g_rotationExtrapolation = true;
 
 static constexpr double kMaxPredictSeconds = 1.0;
 // Plausibility bound for the extrapolated camera move, on top of twice what
@@ -43,16 +41,6 @@ $on_mod(Loaded) {
   g_softToggle = Mod::get()->getSettingValue<bool>("soft-toggle");
   (void)listenForSettingChanges<bool>(
       "soft-toggle", [](bool value) { g_softToggle = value; });
-
-  g_smoothPacing = Mod::get()->getSettingValue<bool>("smooth-frame-pacing");
-  (void)listenForSettingChanges<bool>(
-      "smooth-frame-pacing", [](bool value) { g_smoothPacing = value; });
-
-  g_rotationExtrapolation =
-      Mod::get()->getSettingValue<bool>("rotation-extrapolation");
-  (void)listenForSettingChanges<bool>(
-      "rotation-extrapolation",
-      [](bool value) { g_rotationExtrapolation = value; });
 
   earlyInputSetup();
 }
@@ -566,7 +554,7 @@ static void sampleAngularVelocity(PlayerObject *player, PlayerState &state) {
 // `fake` is the already extrapolated copy of `player`; both are only read.
 static double rotationLead(PlayerObject *player, PlayerObject *fake,
                            const PlayerState &state, double units) {
-  if (!g_rotationExtrapolation || !state.angVelValid || !(units > 0.0))
+  if (!state.angVelValid || !(units > 0.0))
     return 0.0;
   if (player->m_isDead || player->m_isDashing ||
       hasSmoothRotation(player) != state.smoothRotation)
@@ -1451,7 +1439,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
     bool dead = m_playerDied;
 
     auto &pacer = m_fields->m_pacer;
-    bool usePacer = g_smoothPacing && pacer.valid;
+    bool usePacer = pacer.valid;
 
     // How far the render sample sits ahead of the last executed physics step,
     // in update-delta seconds: the unsimulated remainder of the clock plus one
