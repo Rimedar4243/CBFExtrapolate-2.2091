@@ -462,6 +462,17 @@ struct PlayerState {
   // update-delta second (used for visual rotation extrapolation only)
   double angVel = 0.0;
   bool angVelValid = false;
+
+  // Icon angle at the start of the last two physics steps and their lengths
+  // (frames at 60 fps, like update's dt). Kept across frames.
+  float stepRot = 0;
+  float stepDt = 0;
+  float prevStepRot = 0;
+  float prevStepDt = 0;
+  // angular velocity of the step before the last one (cube, ball, wave, robot
+  // and spider only; angVel then holds the last step's)
+  double prevAngVel = 0.0;
+  bool smoothRotation = false; // which of the two estimates angVel holds
 };
 
 // Largest rotation change per frame still treated as continuous motion (more
@@ -470,20 +481,74 @@ static constexpr double kMaxRotationPerFrame = 40.0;
 // Largest rotation lead ever drawn.
 static constexpr double kMaxRotationLead = 12.0;
 
-// Modes whose icon rotation is computed by the physics steps, so it advances
-// in the same uneven per-frame rhythm as the position. Cube and ball spin
-// through CCActions that already run once per drawn frame, and the wave snaps
-// between fixed angles, so those are left alone.
-static bool hasStepDrivenRotation(PlayerObject *player) {
+// Largest rotation change in one physics step still treated as motion in the
+// other modes (the wave flipping direction or a landing snap exceeds it).
+static constexpr double kMaxRotationPerStep = 20.0;
+
+// Ship, UFO and swing follow their velocity smoothly: an averaged angular
+// velocity is enough. The other modes start, stop and reverse abruptly and use
+// the last two physics steps instead (see decayingLead).
+static bool hasSmoothRotation(PlayerObject *player) {
   return player->m_isShip || player->m_isBird || player->m_isSwing;
+}
+
+static bool isCube(PlayerObject *player) {
+  return !player->m_isShip && !player->m_isBird && !player->m_isBall &&
+         !player->m_isDart && !player->m_isRobot && !player->m_isSpider &&
+         !player->m_isSwing;
+}
+
+// Rotation expected `units` seconds after the last step, from the angular
+// velocity of the last two steps (degrees per second). A constant spin goes on
+// at that speed; one that is slowing down keeps slowing by the same ratio per
+// step, so an icon settling on its final angle does not overshoot it; one that
+// just started or reversed is not predicted until the next step confirms it.
+static double decayingLead(double rateNow, double ratePrev, double stepSeconds,
+                           double units) {
+  if (!(stepSeconds > 0.0) || !(units > 0.0) || !(rateNow * ratePrev > 0.0))
+    return 0.0;
+  double ratio = rateNow / ratePrev;
+  if (ratio > 0.999)
+    return (ratio > 1.0 ? ratePrev : rateNow) * units;
+  double steps = units / stepSeconds;
+  return rateNow * stepSeconds * ratio * (1.0 - std::pow(ratio, steps)) /
+         (1.0 - ratio);
+}
+
+// Cube, ball, wave, robot and spider. The angles are read inside GD's update
+// only, so a rotation that is not driven by the physics steps measures as zero
+// and gets no lead.
+static void sampleStepRotation(PlayerObject *player, PlayerState &state) {
+  state.angVelValid = false;
+  if (state.stepDt <= 0.0f || state.prevStepDt <= 0.0f)
+    return;
+  double now = wrapDegrees(player->getRotation() - state.stepRot);
+  double prev = wrapDegrees(state.stepRot - state.prevStepRot);
+  if (!std::isfinite(now) || !std::isfinite(prev) ||
+      std::abs(now) > kMaxRotationPerStep ||
+      std::abs(prev) > kMaxRotationPerStep)
+    return;
+  state.angVel = now * 60.0 / state.stepDt;
+  state.prevAngVel = prev * 60.0 / state.prevStepDt;
+  state.angVelValid =
+      std::isfinite(state.angVel) && std::isfinite(state.prevAngVel);
 }
 
 static void sampleAngularVelocity(PlayerObject *player, PlayerState &state) {
   if (state.steps <= 0 || state.lastDt <= 0.0f)
     return; // nothing simulated: keep the previous estimate
-  if (!hasStepDrivenRotation(player) || player->m_isDead ||
-      player->m_isDashing) {
+  if (player->m_isDead || player->m_isDashing) {
     state.angVelValid = false;
+    return;
+  }
+  bool smooth = hasSmoothRotation(player);
+  if (smooth != state.smoothRotation) {
+    // the two estimates are not interchangeable: start over on a mode switch
+    state.smoothRotation = smooth;
+    state.angVelValid = false;
+  }
+  if (!smooth) {
+    sampleStepRotation(player, state);
     return;
   }
   double simulated = static_cast<double>(state.lastDt) / 60.0;
@@ -498,16 +563,29 @@ static void sampleAngularVelocity(PlayerObject *player, PlayerState &state) {
 }
 
 // Visual rotation lead for `units` update-delta seconds past the last step.
-static double rotationLead(PlayerObject *player, const PlayerState &state,
-                           double units) {
+// `fake` is the already extrapolated copy of `player`; both are only read.
+static double rotationLead(PlayerObject *player, PlayerObject *fake,
+                           const PlayerState &state, double units) {
   if (!g_rotationExtrapolation || !state.angVelValid || !(units > 0.0))
     return 0.0;
-  if (!hasStepDrivenRotation(player) || player->m_isDead ||
-      player->m_isDashing)
+  if (player->m_isDead || player->m_isDashing ||
+      hasSmoothRotation(player) != state.smoothRotation)
     return 0.0;
-  double lead = state.angVel * units;
+  double lead = state.smoothRotation
+                    ? state.angVel * units
+                    : decayingLead(state.angVel, state.prevAngVel,
+                                   state.stepDt / 60.0, units);
   if (!std::isfinite(lead))
     return 0.0;
+  // A cube that is (or is predicted to be) on flat ground comes to rest on a
+  // quarter turn: never draw it past the next one.
+  if (isCube(player) && !player->m_isOnSlope && !fake->m_isOnSlope &&
+      (player->m_isOnGround || fake->m_isOnGround)) {
+    double rot = player->getRotation();
+    double toUpper = std::ceil(rot / 90.0) * 90.0 - rot;
+    double toLower = std::floor(rot / 90.0) * 90.0 - rot;
+    lead = std::clamp(lead, toLower, toUpper);
+  }
   return std::clamp(lead, -kMaxRotationLead, kMaxRotationLead);
 }
 
@@ -1518,11 +1596,11 @@ class $modify(MyBGL, GJBaseGameLayer) {
       real->CCNode::setPosition(fakePos);
       real->m_position = fakeRobPos;
 
-      // Same treatment for the icon angle in the modes whose rotation is
-      // stepped by physics. CCSprite::setRotation skips GameObject /
-      // PlayerObject::setRotation, so the oriented hitbox is untouched.
+      // Same treatment for the icon angle, in every game mode.
+      // CCSprite::setRotation skips GameObject / PlayerObject::setRotation, so
+      // the oriented hitbox is untouched.
       double units = (tCurrentClamped - state.lastTime) * timeScale;
-      double lead = rotationLead(real, state, units);
+      double lead = rotationLead(real, fake, state, units);
       if (lead != 0.0) {
         float &origRotX = isP2 ? origP2RotX : origP1RotX;
         float &origRotY = isP2 ? origP2RotY : origP1RotY;
@@ -1855,6 +1933,10 @@ class $modify(MyPlayer, PlayerObject) {
         state->lastRot = rotBefore;
         state->lastDt = 0;
       }
+      state->prevStepRot = state->stepRot;
+      state->prevStepDt = state->stepDt;
+      state->stepRot = rotBefore;
+      state->stepDt = dt;
     }
 
     PlayerObject::update(dt);

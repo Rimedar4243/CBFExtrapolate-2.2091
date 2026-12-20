@@ -1,3 +1,9 @@
+# 2.5.1
+- Icon rotation is now extrapolated in every game mode: cube, ball, wave, robot and spider join ship, UFO and swing
+  - Uses the last two physics steps: a rotation that is settling slows down with the icon instead of overshooting, a reversal is corrected on the next step, and a cube on flat ground is never drawn past the next quarter turn
+  - Sudden angle jumps, such as a wave flipping direction, are not predicted
+  - Dashing and platformer mode are still left alone
+
 # 2.5.0
 - Ported to Geometry Dash 2.2091 and Geode SDK 6.1.0
   - `PlayLayer::init` hook follows the new `(level, dontCreateObjects)` signature
