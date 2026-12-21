@@ -1,3 +1,8 @@
+# 2.5.8
+- Levels that make a D block follow the wave all the way (Wavetrip, for one) were drawn without vertical extrapolation for the whole level: the drawn height of a wave touching a D block was held at the real one. It is now held only while the wave really slides along a surface
+- The wave trail, the icon trail (every game mode) and the ship / UFO / swing fire now end at the drawn icon instead of at the real player a little behind it. Only their drawing moves; it is put back after the draw
+- New "Prediction Check (debug)" setting, off by default: compares the drawn prediction with where the game really puts the player and writes the differences to the Geode log. It only reads
+
 # 2.5.7
 - After the draw, the layers the camera moves (object layer, background, ground, middleground and their sprites) are put back by calling only the setters whose value actually changed. Before, every setter ran on every node every frame, which marks each node, and for batched sprites their whole subtree, for recalculation and re-uploads sprite colours even when nothing moved
 - Less work per frame, which keeps frame times even at high refresh rates: the copy of the game state the draw restores from is kept and refilled instead of built from scratch every frame, and the camera tween filter no longer builds a new map every frame
