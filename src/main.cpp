@@ -1887,6 +1887,11 @@ class $modify(MyBGL, GJBaseGameLayer) {
     float origP2RotY = 0.f;
     bool rotatedP1 = false;
     bool rotatedP2 = false;
+    // the wave trail's live end, as GD left it (it is moved with the icon)
+    CCPoint origP1TrailEnd = {0, 0};
+    CCPoint origP2TrailEnd = {0, 0};
+    bool trailMovedP1 = false;
+    bool trailMovedP2 = false;
 
     // Shared by P1 and P2; only the click filter differs.
     auto extrapolateRealPlayer = [&](bool isP2) {
@@ -1956,6 +1961,27 @@ class $modify(MyBGL, GJBaseGameLayer) {
       // setPosition (which updates the hitbox state)
       real->CCNode::setPosition(fakePos);
       real->m_position = fakeRobPos;
+
+      // The wave trail is drawn from its points to a live end GD places on
+      // the player at each physics step, and its scheduled rebuild ran before
+      // this draw. Without this the icon is drawn ahead of the trail's end,
+      // by a gap that changes every frame. The live end moves by the same
+      // amount as the icon and the trail's drawing is rebuilt; both are put
+      // back after the draw. Only the trail's drawing changes: its points
+      // and the player's state are untouched.
+      HardStreak *trail = real->m_waveTrail;
+      if (real->m_isDart && trail && trail->m_drawStreak &&
+          trail->m_pointArray && trail->m_pointArray->count() > 0) {
+        CCPoint shift = fakeRobPos - origRob;
+        if (std::isfinite(shift.x) && std::isfinite(shift.y) &&
+            (shift.x != 0.f || shift.y != 0.f)) {
+          CCPoint &origEnd = isP2 ? origP2TrailEnd : origP1TrailEnd;
+          origEnd = trail->m_currentPoint;
+          trail->m_currentPoint = origEnd + shift;
+          trail->updateStroke(0.f);
+          (isP2 ? trailMovedP2 : trailMovedP1) = true;
+        }
+      }
 
       // Same treatment for the icon angle, in every game mode.
       // CCSprite::setRotation skips GameObject / PlayerObject::setRotation, so
@@ -2130,6 +2156,14 @@ class $modify(MyBGL, GJBaseGameLayer) {
         m_player1->CCSprite::setRotationX(origP1RotX);
         m_player1->CCSprite::setRotationY(origP1RotY);
       }
+    }
+    if (trailMovedP1 && m_player1 && m_player1->m_waveTrail) {
+      m_player1->m_waveTrail->m_currentPoint = origP1TrailEnd;
+      m_player1->m_waveTrail->updateStroke(0.f);
+    }
+    if (trailMovedP2 && m_player2 && m_player2->m_waveTrail) {
+      m_player2->m_waveTrail->m_currentPoint = origP2TrailEnd;
+      m_player2->m_waveTrail->updateStroke(0.f);
     }
     if (hasP2 && simulatedP2) {
       m_player2->CCNode::setPosition(origP2);
