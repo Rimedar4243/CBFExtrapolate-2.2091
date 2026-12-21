@@ -949,11 +949,8 @@ class $modify(MyBGL, GJBaseGameLayer) {
 
   void restoreGroundState(GJGroundLayer *ground, const GroundState &state) {
     if (ground) {
-      ground->setPositionX(state.x);
-      ground->setPositionY(state.y);
-      ground->setScaleX(state.scaleX);
-      ground->setScaleY(state.scaleY);
-      ground->setRotation(state.rotation);
+      restoreNode(ground, {state.x, state.y}, state.rotation, state.scaleX,
+                  state.scaleY);
       ground->m_ground1Offset = state.offset;
       ground->m_unk1cc = state.unk;
       ground->m_showGround = state.showGround;
@@ -971,7 +968,9 @@ class $modify(MyBGL, GJBaseGameLayer) {
     float scaleY;
     bool visible;
     unsigned char opacity;
-    bool hasOpacity;
+    // the node's colour interface, found once when it is saved (null if it
+    // has none); valid as long as the node, which is retained
+    cocos2d::CCRGBAProtocol *rgba;
   };
 
   // Each saved node is retained until releaseSavedNodes(), so its pointer
@@ -982,14 +981,13 @@ class $modify(MyBGL, GJBaseGameLayer) {
       return;
     node->retain();
     unsigned char opacity = 255;
-    bool hasOpacity = false;
-    if (auto rgba = dynamic_cast<cocos2d::CCRGBAProtocol *>(node)) {
+    auto rgba = dynamic_cast<cocos2d::CCRGBAProtocol *>(node);
+    if (rgba) {
       opacity = rgba->getOpacity();
-      hasOpacity = true;
     }
     saved.push_back({node, node->getPosition(), node->getRotation(),
                      node->getScaleX(), node->getScaleY(), node->isVisible(),
-                     opacity, hasOpacity});
+                     opacity, rgba});
     if (node->getChildren()) {
       for (auto *child :
            geode::cocos::CCArrayExt<cocos2d::CCNode *>(node->getChildren())) {
@@ -1023,17 +1021,38 @@ class $modify(MyBGL, GJBaseGameLayer) {
 
     for (const auto &state : saved) {
       if (isInTree(state.node, root)) {
-        state.node->setPosition(state.position);
-        state.node->setRotation(state.rotation);
-        state.node->setScaleX(state.scaleX);
-        state.node->setScaleY(state.scaleY);
-        state.node->setVisible(state.visible);
-        if (state.hasOpacity) {
-          if (auto rgba = dynamic_cast<cocos2d::CCRGBAProtocol *>(state.node)) {
-            rgba->setOpacity(state.opacity);
-          }
+        restoreNode(state.node, state.position, state.rotation, state.scaleX,
+                    state.scaleY);
+        if (state.node->isVisible() != state.visible) {
+          state.node->setVisible(state.visible);
+        }
+        if (state.rgba && state.rgba->getOpacity() != state.opacity) {
+          state.rgba->setOpacity(state.opacity);
         }
       }
+    }
+  }
+
+  // Puts a node's transform back, calling only the setters whose value
+  // actually changed. Every cocos setter marks the node (and, for a batched
+  // sprite, its whole subtree) for recalculation, so restoring the nodes the
+  // camera did not move costs nothing this way. The end state is exactly the
+  // same as calling every setter.
+  static void restoreNode(cocos2d::CCNode *node, const cocos2d::CCPoint &pos,
+                          float rotation, float scaleX, float scaleY) {
+    const auto &now = node->getPosition();
+    if (now.x != pos.x || now.y != pos.y) {
+      node->setPosition(pos);
+    }
+    // setRotation sets both axes, so both are compared
+    if (node->getRotationX() != rotation || node->getRotationY() != rotation) {
+      node->setRotation(rotation);
+    }
+    if (node->getScaleX() != scaleX) {
+      node->setScaleX(scaleX);
+    }
+    if (node->getScaleY() != scaleY) {
+      node->setScaleY(scaleY);
     }
   }
 
@@ -1855,10 +1874,8 @@ class $modify(MyBGL, GJBaseGameLayer) {
       }
 
       if (hasObj) {
-        m_objectLayer->setPosition(origObj);
-        m_objectLayer->setScaleX(origObjScaleX);
-        m_objectLayer->setScaleY(origObjScaleY);
-        m_objectLayer->setRotation(origObjRot);
+        restoreNode(m_objectLayer, origObj, origObjRot, origObjScaleX,
+                    origObjScaleY);
       }
       restoreGroundState(m_groundLayer, groundState1);
       restoreGroundState(m_groundLayer2, groundState2);
@@ -1868,23 +1885,19 @@ class $modify(MyBGL, GJBaseGameLayer) {
       restoreNodePositions(savedMiddleground, m_middleground);
 
       if (hasBg) {
-        m_background->setPosition(origBgPos);
-        m_background->setScaleX(origBgScaleX);
-        m_background->setScaleY(origBgScaleY);
-        m_background->setRotation(origBgRot);
+        restoreNode(m_background, origBgPos, origBgRot, origBgScaleX,
+                    origBgScaleY);
       }
 
       if (m_inShaderObjectLayer) {
-        m_inShaderObjectLayer->setPosition(origInShaderObjPos);
-        m_inShaderObjectLayer->setScaleX(origInShaderObjScaleX);
-        m_inShaderObjectLayer->setScaleY(origInShaderObjScaleY);
-        m_inShaderObjectLayer->setRotation(origInShaderObjRot);
+        restoreNode(m_inShaderObjectLayer, origInShaderObjPos,
+                    origInShaderObjRot, origInShaderObjScaleX,
+                    origInShaderObjScaleY);
       }
       if (m_aboveShaderObjectLayer) {
-        m_aboveShaderObjectLayer->setPosition(origAboveShaderObjPos);
-        m_aboveShaderObjectLayer->setScaleX(origAboveShaderObjScaleX);
-        m_aboveShaderObjectLayer->setScaleY(origAboveShaderObjScaleY);
-        m_aboveShaderObjectLayer->setRotation(origAboveShaderObjRot);
+        restoreNode(m_aboveShaderObjectLayer, origAboveShaderObjPos,
+                    origAboveShaderObjRot, origAboveShaderObjScaleX,
+                    origAboveShaderObjScaleY);
       }
     };
 
