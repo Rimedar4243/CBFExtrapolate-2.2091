@@ -1,5 +1,6 @@
 # 2.5.5
-- Input latency on every platform (Windows, macOS, Android32, Android64, iOS); only the drawn prediction is changed
+- This release is built for Windows, Android32 and Android64 only; macOS and iOS stay on 2.5.4 for now
+- Input latency on Windows, Android32 and Android64; only the drawn prediction is changed
   - Without Click Between Frames, a click waiting in GD's queue is drawn where GD will apply it: in its physics step with Click Between Steps on, at the start of the next update otherwise. Before, such clicks could be left out of the prediction until physics caught up
   - Click and touch timestamps on another clock than the mod's are mapped through GD's platform clock, with or without Click Between Frames, or taken as just made when that is not possible, so a click is never dropped from the prediction because of its clock
   - A press and a release at the same moment keep their order in the prediction
