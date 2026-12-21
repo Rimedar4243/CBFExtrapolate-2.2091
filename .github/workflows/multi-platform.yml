@@ -20,11 +20,11 @@ jobs:
           target: Win64
 
         - name: macOS
-          os: macos-latest
+          os: macos-15
           target: MacOS
 
         - name: iOS
-          os: macos-latest
+          os: macos-15
           target: iOS
 
         - name: Android32
