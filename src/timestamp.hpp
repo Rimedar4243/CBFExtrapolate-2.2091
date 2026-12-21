@@ -49,15 +49,11 @@ inline TimestampType getCurrentTimestamp() {
 #endif
 
 // GD stamps clicks and touches with its own platform clock, which need not be
-// the clock above. Adding this offset maps such a timestamp onto
-// getCurrentTimestamp(). Only the drawn prediction uses it; GD keeps its own
-// timestamps. Called only for a click whose timestamp does not fit the mod's
-// clock, not every frame. Not used on macOS and iOS: there the offset is 0,
-// and such a click is taken as made just now.
+// the clock above (on any of the five platforms). Adding this offset maps such
+// a timestamp onto getCurrentTimestamp(). Only the drawn prediction uses it;
+// GD keeps its own timestamps. Called only for a click whose timestamp does
+// not fit the mod's clock, not every frame.
 inline TimestampType inputClockOffset() {
-#if defined(GEODE_IS_MACOS) || defined(GEODE_IS_IOS)
-  return 0.0;
-#else
 #ifdef GEODE_IS_ANDROID
   // on Android GD's clock lives in JniHelper; CCEGLViewProtocol's is not
   // exported by the game's library
@@ -71,5 +67,4 @@ inline TimestampType inputClockOffset() {
 #endif
   double offset = getCurrentTimestamp() - platform;
   return std::isfinite(offset) ? offset : 0.0;
-#endif
 }

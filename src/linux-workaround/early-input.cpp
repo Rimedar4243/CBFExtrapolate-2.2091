@@ -46,16 +46,10 @@ static void hookCbfSoftToggle() {
 }
 
 bool cbfActive() {
-#if defined(GEODE_IS_MACOS) || defined(GEODE_IS_IOS)
-  // macOS and iOS never use Click Between Frames timestamps in the
-  // prediction: clicks are drawn where GD's own queue handling puts them
-  return false;
-#else
   // mods cannot be loaded at runtime, so this only has to be looked up once
   static bool const loaded =
       Loader::get()->getLoadedMod("syzzi.click_between_frames") != nullptr;
   return loaded && !g_cbfSoftToggle;
-#endif
 }
 
 void earlyInputSetup() {
