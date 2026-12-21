@@ -1,5 +1,5 @@
 # 2.5.8
-- Levels that make a D block follow the wave all the way (Wavetrip, for one) were drawn without vertical extrapolation for the whole level: the drawn height of a wave touching a D block was held at the real one. It is now held only while the wave really slides along a surface
+- D block extrapolation updated: a wave touching a D block is now extrapolated vertically too, and its drawn height is held only while it really slides along a surface
 - The wave trail, the icon trail (every game mode) and the ship / UFO / swing fire now end at the drawn icon instead of at the real player a little behind it. Only their drawing moves; it is put back after the draw
 - New "Prediction Check (debug)" setting, off by default: compares the drawn prediction with where the game really puts the player and writes the differences to the Geode log. It only reads
 
