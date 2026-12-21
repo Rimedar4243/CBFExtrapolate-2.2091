@@ -1,3 +1,7 @@
+# 2.5.6
+- macOS and iOS are built again (on Intel macOS runners), so this release is for all five platforms: Windows, macOS, Android32, Android64 and iOS
+- No code changes since 2.5.5: on macOS and iOS this brings the 2.5.5 changes listed below
+
 # 2.5.5
 - This release is built for Windows, Android32 and Android64 only; macOS and iOS stay on 2.5.4 for now
 - Input latency on Windows, Android32 and Android64; only the drawn prediction is changed
