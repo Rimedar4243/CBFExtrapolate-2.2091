@@ -1,3 +1,8 @@
+# 2.5.7
+- Less work per frame, which keeps frame times even at high refresh rates: the copy of the game state the draw restores from is kept and refilled instead of built from scratch every frame, and the camera tween filter no longer builds a new map every frame
+- A prediction that runs into a hazard stops where GD will kill the player, so the icon is no longer drawn inside the spike for a frame before the death; it also stops spinning there
+- The drawn lead is capped at 0.125 s (enough for a steady 20 fps), and before the frame pacer has measured the display the assumed interval is capped at 1/30 s, so a stutter can no longer throw the icon and the camera far ahead for one frame
+
 # 2.5.6
 - macOS and iOS are built again (on Intel macOS runners), so this release is for all five platforms: Windows, macOS, Android32, Android64 and iOS
 - No code changes since 2.5.5: on macOS and iOS this brings the 2.5.5 changes listed below

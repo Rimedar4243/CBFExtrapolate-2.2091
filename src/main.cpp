@@ -29,7 +29,13 @@ using namespace geode::prelude;
 static bool g_softToggle = false;
 static bool g_extrapolating = false;
 
-static constexpr double kMaxPredictSeconds = 1.0;
+// Longest lead ever drawn (enough for a steady 20 fps). A longer one only
+// comes from a stutter, and drawing that far ahead would throw the icon and
+// the camera forward for one frame and back on the next.
+static constexpr double kMaxPredictSeconds = 0.125;
+// Display interval assumed before the frame pacer has measured one, so the
+// long delta of a stutter is never taken for the interval.
+static constexpr double kMaxFallbackInterval = 1.0 / 30.0;
 // Plausibility bound for the extrapolated camera move, on top of twice what
 // the drawn players moved: fast camera tweens stay well inside it, a camera
 // that jumps on its own (teleport snap, bad state) does not.
@@ -1048,6 +1054,11 @@ class $modify(MyBGL, GJBaseGameLayer) {
     std::vector<SavedNodeState> m_savedGround1;
     std::vector<SavedNodeState> m_savedGround2;
     std::vector<SavedNodeState> m_savedMiddleground;
+    GameStateSnapshot m_gameStateSnapshot;
+
+    // Set when GD kills the fake player during a prediction (it hit a
+    // hazard). Only the drawn prediction reads it.
+    bool m_fakeHitHazard = false;
 
     ~Fields() {
       cleanUpFakePlayer(m_fakePlayer1);
@@ -1337,7 +1348,8 @@ class $modify(MyBGL, GJBaseGameLayer) {
 
     // (the snapshot includes the camera tweens; restoreSimulationState below
     // puts them back whenever anything here could have changed them)
-    GameStateSnapshot origGameState(m_gameState);
+    auto &origGameState = m_fields->m_gameStateSnapshot;
+    origGameState.capture(m_gameState);
     auto origCameraOffset = m_gameState.m_cameraOffset;
     auto origCameraZoom = m_gameState.m_cameraZoom;
     auto origCameraAngle = m_gameState.m_cameraAngle;
@@ -1536,6 +1548,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
         if (!std::isfinite(frameDt) || frameDt < 0.0) {
           frameDt = 0.0;
         }
+        frameDt = std::min(frameDt, kMaxFallbackInterval);
         advance = m_extraDelta + std::max(frameDt, 0.5 * quantum);
       }
       if (!std::isfinite(advance) || advance < 0.0) {
@@ -1597,6 +1610,14 @@ class $modify(MyBGL, GJBaseGameLayer) {
           double currentTime = state.lastTime;
           double targetTime = state.lastTime + dtSeconds;
           state.isDead = false;
+          // A prediction that hits a hazard stops there: the icon is drawn
+          // where GD will kill it, not inside the spike. If the very first
+          // step already dies, the real player sits in a hazard without dying
+          // (noclip, or it dies on GD's next step anyway): then deaths are
+          // ignored for this prediction, as before.
+          m_fields->m_fakeHitHazard = false;
+          int stepsRun = 0;
+          bool ignoreHazards = false;
 
           auto updatePlayerStep = [&](double dtFrames) {
             float delta = static_cast<float>(dtFrames);
@@ -1658,14 +1679,26 @@ class $modify(MyBGL, GJBaseGameLayer) {
           auto updatePlayerSubstepped = [&](double dtFrames) {
             constexpr double kStepFrames = 0.25;
             double remaining = dtFrames;
-            while (remaining > 1e-9) {
+            while (remaining > 1e-9 && !state.isDead) {
               double chunk = std::min(remaining, kStepFrames);
               updatePlayerStep(chunk);
               remaining -= chunk;
+              if (m_fields->m_fakeHitHazard) {
+                m_fields->m_fakeHitHazard = false;
+                if (stepsRun == 0) {
+                  ignoreHazards = true;
+                } else if (!ignoreHazards) {
+                  state.isDead = true;
+                }
+              }
+              stepsRun++;
             }
           };
 
           for (const auto &cmd : sortedClicks) {
+            if (state.isDead) {
+              break;
+            }
             if (cmd.m_timestamp >= currentTime && cmd.m_timestamp < targetTime) {
               double dt = (cmd.m_timestamp - currentTime) * timeScale;
               double dtFrames = dt * 60.0;
@@ -1685,7 +1718,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
             }
           }
 
-          if (targetTime > currentTime) {
+          if (targetTime > currentTime && !state.isDead) {
             double dt = (targetTime - currentTime) * timeScale;
             double dtFrames = dt * 60.0;
 
@@ -1693,6 +1726,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
           }
 
           player->m_isDead = false;
+          m_fields->m_fakeHitHazard = false;
 
           g_extrapolating = false;
         };
@@ -1779,7 +1813,8 @@ class $modify(MyBGL, GJBaseGameLayer) {
       // CCSprite::setRotation skips GameObject / PlayerObject::setRotation, so
       // the oriented hitbox is untouched.
       double units = (tCurrentClamped - state.lastTime) * timeScale;
-      double lead = rotationLead(real, fake, state, units);
+      // an icon stopped at a hazard does not keep spinning either
+      double lead = state.isDead ? 0.0 : rotationLead(real, fake, state, units);
       if (lead != 0.0) {
         float &origRotX = isP2 ? origP2RotX : origP1RotX;
         float &origRotY = isP2 ? origP2RotY : origP1RotY;
@@ -1874,15 +1909,16 @@ class $modify(MyBGL, GJBaseGameLayer) {
         double warpedDt = advanceSeconds;
         float dtFloat = static_cast<float>(warpedDt);
 
-        std::unordered_map<int, GJValueTween> filteredTweens;
-        for (const auto &[actionID, tween] : m_gameState.m_tweenActions) {
-          if (actionID == 1 || actionID == 2 || actionID == 7 ||
-              (actionID >= 10 && actionID <= 19) || actionID == 21 ||
-              actionID == 22) {
-            filteredTweens[actionID] = tween;
-          }
-        }
-        m_gameState.m_tweenActions = filteredTweens;
+        // only the camera tweens run ahead; the rest are dropped in place (the
+        // game state is restored from the snapshot afterwards), so no new map
+        // is built every frame
+        std::erase_if(m_gameState.m_tweenActions, [](const auto &entry) {
+          int actionID = entry.first;
+          bool camera = actionID == 1 || actionID == 2 || actionID == 7 ||
+                        (actionID >= 10 && actionID <= 19) ||
+                        actionID == 21 || actionID == 22;
+          return !camera;
+        });
 
 #ifndef GEODE_IS_IOS
         // GJGameState::updateTweenActions has no iOS address in the 2.2091
@@ -2200,10 +2236,12 @@ class $modify(MyPlayLayer, PlayLayer) {
     }
     auto myGL = static_cast<MyBGL *>(static_cast<GJBaseGameLayer *>(this));
     if (myGL) {
-      if (player == myGL->m_fields->m_fakePlayer1) {
-        return;
-      }
-      if (player == myGL->m_fields->m_fakePlayer2) {
+      // a fake player never dies; the drawn prediction only notes the hit
+      if (player == myGL->m_fields->m_fakePlayer1 ||
+          player == myGL->m_fields->m_fakePlayer2) {
+        if (g_extrapolating) {
+          myGL->m_fields->m_fakeHitHazard = true;
+        }
         return;
       }
     }

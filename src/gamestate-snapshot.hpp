@@ -13,21 +13,22 @@
 // compiler allows it. Older bindings put a CCPoint in a union, which removed the
 // copy operations: for those the plain fields are copied as raw bytes and the
 // containers are rebuilt one by one.
+//
+// One snapshot lives as long as the layer and is captured again every frame:
+// copying into the same object lets the containers keep their memory, so a
+// frame does not allocate a whole new copy of the game state.
 class GameStateSnapshot {
   static constexpr bool kCopyable =
       std::is_copy_constructible_v<GJGameState> &&
       std::is_copy_assignable_v<GJGameState>;
 
 public:
-  explicit GameStateSnapshot(const GJGameState &src) {
-    if constexpr (kCopyable) {
-      std::construct_at(saved(), src);
-    } else {
-      copyRaw(*saved(), src);
-    }
-  }
+  GameStateSnapshot() = default;
 
   ~GameStateSnapshot() {
+    if (!m_live) {
+      return;
+    }
     if constexpr (kCopyable) {
       std::destroy_at(saved());
     } else {
@@ -38,6 +39,25 @@ public:
   GameStateSnapshot(const GameStateSnapshot &) = delete;
   GameStateSnapshot &operator=(const GameStateSnapshot &) = delete;
 
+  void capture(const GJGameState &src) {
+    if (!m_live) {
+      if constexpr (kCopyable) {
+        std::construct_at(saved(), src);
+      } else {
+        copyRaw(*saved(), src);
+      }
+      m_live = true;
+      return;
+    }
+    if constexpr (kCopyable) {
+      *saved() = src;
+    } else {
+      destroyContainers(*saved());
+      copyRaw(*saved(), src);
+    }
+  }
+
+  // only after capture()
   void restore(GJGameState &dst) const {
     if constexpr (kCopyable) {
       dst = *saved();
@@ -98,4 +118,5 @@ private:
   }
 
   alignas(GJGameState) std::byte m_storage[sizeof(GJGameState)];
+  bool m_live = false;
 };
