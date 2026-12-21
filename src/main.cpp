@@ -48,9 +48,13 @@ $on_mod(Loaded) {
   g_softToggle = Mod::get()->getSettingValue<bool>("soft-toggle");
   (void)listenForSettingChanges<bool>(
       "soft-toggle", [](bool value) { g_softToggle = value; });
-  g_predictionCheck = Mod::get()->getSettingValue<bool>("prediction-check");
-  (void)listenForSettingChanges<bool>(
-      "prediction-check", [](bool value) { g_predictionCheck = value; });
+  // The prediction check is a debug tool: its setting is only in private
+  // builds' mod.json. Without it the check stays off.
+  if (Mod::get()->hasSetting("prediction-check")) {
+    g_predictionCheck = Mod::get()->getSettingValue<bool>("prediction-check");
+    (void)listenForSettingChanges<bool>(
+        "prediction-check", [](bool value) { g_predictionCheck = value; });
+  }
 
   earlyInputSetup();
 }

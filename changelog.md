@@ -1,7 +1,6 @@
 # 2.5.8
 - D block extrapolation updated: a wave touching a D block is now extrapolated vertically too, and its drawn height is held only while it really slides along a surface
 - The wave trail, the icon trail (every game mode) and the ship / UFO / swing fire now end at the drawn icon instead of at the real player a little behind it. Only their drawing moves; it is put back after the draw
-- New "Prediction Check (debug)" setting, off by default: compares the drawn prediction with where the game really puts the player and writes the differences to the Geode log. It only reads
 
 # 2.5.7
 - After the draw, the layers the camera moves (object layer, background, ground, middleground and their sprites) are put back by calling only the setters whose value actually changed. Before, every setter ran on every node every frame, which marks each node, and for batched sprites their whole subtree, for recalculation and re-uploads sprite colours even when nothing moved
