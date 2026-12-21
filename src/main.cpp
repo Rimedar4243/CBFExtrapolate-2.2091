@@ -1993,7 +1993,13 @@ class $modify(MyBGL, GJBaseGameLayer) {
 
       auto fakePos = fake->getPosition();
       auto fakeRobPos = fake->m_position;
-      if (real->m_stateDartSlide > 0 && !real->m_isOnSlope) {
+      // A wave sliding along a surface (D block) keeps its drawn height.
+      // Only while it really slides: its height did not change over the last
+      // physics steps. Some levels make a D block follow the wave all the
+      // way; there the wave flies diagonally while touching it and must be
+      // extrapolated in both directions.
+      if (real->m_stateDartSlide > 0 && !real->m_isOnSlope &&
+          std::fabs(origPos.y - state.lastPos.y) < 0.01f) {
         fakePos.y = origPos.y;
         fakeRobPos.y = origRob.y;
       }
