@@ -48,10 +48,20 @@ $on_mod(Loaded) {
   g_softToggle = Mod::get()->getSettingValue<bool>("soft-toggle");
   (void)listenForSettingChanges<bool>(
       "soft-toggle", [](bool value) { g_softToggle = value; });
-  // The prediction check is a debug tool: its setting is only in private
-  // builds' mod.json. Without it the check stays off.
+  // The prediction check is a debug tool with no setting in public builds.
+  // It is turned on by a file named "prediction-check" in the mod's save
+  // folder (kept across updates), or by the setting of a private build's
+  // mod.json. Read once when the game starts.
+  if (file::readString(Mod::get()->getSaveDir() / "prediction-check")
+          .isOk()) {
+    g_predictionCheck = true;
+    log::info("Prediction check is on (prediction-check file in the save "
+              "folder)");
+  }
   if (Mod::get()->hasSetting("prediction-check")) {
-    g_predictionCheck = Mod::get()->getSettingValue<bool>("prediction-check");
+    g_predictionCheck =
+        g_predictionCheck ||
+        Mod::get()->getSettingValue<bool>("prediction-check");
     (void)listenForSettingChanges<bool>(
         "prediction-check", [](bool value) { g_predictionCheck = value; });
   }
