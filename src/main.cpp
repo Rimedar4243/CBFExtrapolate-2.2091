@@ -512,6 +512,44 @@ struct PredictionCheckStats {
 };
 static PredictionCheckStats g_checkStats;
 
+// A motion streak (the icon trail, the ship / UFO / swing fire) is drawn
+// from vertices built in its scheduled update, which ends at the player's
+// real position. For the draw its newest point is moved by the icon's lead;
+// the saved vertices are put back afterwards. Only drawing data changes.
+struct StreakHead {
+  CCMotionStreak *streak = nullptr;
+  unsigned int index = 0;
+  ccVertex2F v0{0.f, 0.f};
+  ccVertex2F v1{0.f, 0.f};
+};
+
+static void shiftStreakHead(CCMotionStreak *streak, const CCPoint &shift,
+                            StreakHead &out) {
+  out.streak = nullptr;
+  if (!streak || !streak->isVisible() || streak->m_uNuPoints == 0 ||
+      !streak->m_pVertices || streak->m_uNuPoints > streak->m_uMaxPoints) {
+    return;
+  }
+  unsigned int i = streak->m_uNuPoints - 1;
+  out.streak = streak;
+  out.index = i;
+  out.v0 = streak->m_pVertices[i * 2];
+  out.v1 = streak->m_pVertices[i * 2 + 1];
+  streak->m_pVertices[i * 2].x += shift.x;
+  streak->m_pVertices[i * 2].y += shift.y;
+  streak->m_pVertices[i * 2 + 1].x += shift.x;
+  streak->m_pVertices[i * 2 + 1].y += shift.y;
+}
+
+static void restoreStreakHead(StreakHead &head) {
+  auto streak = head.streak;
+  if (streak && streak->m_pVertices && head.index < streak->m_uMaxPoints) {
+    streak->m_pVertices[head.index * 2] = head.v0;
+    streak->m_pVertices[head.index * 2 + 1] = head.v1;
+  }
+  head.streak = nullptr;
+}
+
 static const char *gameModeName(PlayerObject *p) {
   if (p->m_isShip) return "ship";
   if (p->m_isBird) return "ufo";
@@ -1892,6 +1930,8 @@ class $modify(MyBGL, GJBaseGameLayer) {
     CCPoint origP2TrailEnd = {0, 0};
     bool trailMovedP1 = false;
     bool trailMovedP2 = false;
+    // icon trail and ship fire of P1, then of P2
+    StreakHead streakHeads[4];
 
     // Shared by P1 and P2; only the click filter differs.
     auto extrapolateRealPlayer = [&](bool isP2) {
@@ -1980,6 +2020,17 @@ class $modify(MyBGL, GJBaseGameLayer) {
           trail->m_currentPoint = origEnd + shift;
           trail->updateStroke(0.f);
           (isP2 ? trailMovedP2 : trailMovedP1) = true;
+        }
+      }
+
+      // the icon trail (every game mode) and the ship / UFO / swing fire
+      {
+        CCPoint shift = fakeRobPos - origRob;
+        if (std::isfinite(shift.x) && std::isfinite(shift.y) &&
+            (shift.x != 0.f || shift.y != 0.f)) {
+          int base = isP2 ? 2 : 0;
+          shiftStreakHead(real->m_regularTrail, shift, streakHeads[base]);
+          shiftStreakHead(real->m_shipStreak, shift, streakHeads[base + 1]);
         }
       }
 
@@ -2156,6 +2207,9 @@ class $modify(MyBGL, GJBaseGameLayer) {
         m_player1->CCSprite::setRotationX(origP1RotX);
         m_player1->CCSprite::setRotationY(origP1RotY);
       }
+    }
+    for (auto &head : streakHeads) {
+      restoreStreakHead(head);
     }
     if (trailMovedP1 && m_player1 && m_player1->m_waveTrail) {
       m_player1->m_waveTrail->m_currentPoint = origP1TrailEnd;
