@@ -49,6 +49,12 @@
 			"default": true,
 			"enable-if": "saved:cbf-1-5-0",
 			"enable-if-description": "Requires Click Between Frames v1.5.0"
+		},
+		"prediction-check": {
+			"name": "Prediction Check (debug)",
+			"description": "Compares the drawn prediction with where the game really puts the player a few physics steps later and writes the differences to the Geode log. Only reads; for finding levels where the prediction goes wrong.",
+			"type": "bool",
+			"default": false
 		}
 	}
 }

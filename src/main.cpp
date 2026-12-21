@@ -28,6 +28,7 @@ using namespace geode::prelude;
 
 static bool g_softToggle = false;
 static bool g_extrapolating = false;
+static bool g_predictionCheck = false;
 
 // Longest lead ever drawn (enough for a steady 20 fps). A longer one only
 // comes from a stutter, and drawing that far ahead would throw the icon and
@@ -47,6 +48,9 @@ $on_mod(Loaded) {
   g_softToggle = Mod::get()->getSettingValue<bool>("soft-toggle");
   (void)listenForSettingChanges<bool>(
       "soft-toggle", [](bool value) { g_softToggle = value; });
+  g_predictionCheck = Mod::get()->getSettingValue<bool>("prediction-check");
+  (void)listenForSettingChanges<bool>(
+      "prediction-check", [](bool value) { g_predictionCheck = value; });
 
   earlyInputSetup();
 }
@@ -467,7 +471,97 @@ struct PlayerState {
   // and spider only; angVel then holds the last step's)
   double prevAngVel = 0.0;
   bool smoothRotation = false; // which of the two estimates angVel holds
+
+  // Prediction check (debug setting). realSteps counts the real player's
+  // physics steps; inputEpoch changes whenever GD is about to process clicks,
+  // so a prediction made before them is never compared with a path they
+  // changed. predicted[] holds, per future step, the position the drawn
+  // prediction gave it.
+  struct PredictedStep {
+    uint64_t step = 0;
+    uint32_t epoch = 0;
+    int ahead = 0; // how many steps ahead it was predicted
+    CCPoint pos = {0, 0};
+  };
+  uint64_t realSteps = 0;
+  uint32_t inputEpoch = 0;
+  std::array<PredictedStep, 64> predicted{};
 };
+
+// Prediction check: how far the drawn prediction was from where GD really
+// put the player once its physics reached the same step. Only reads, and only
+// when the "prediction-check" setting is on; the results go to the Geode log.
+struct PredictionCheckStats {
+  uint64_t samples = 0;
+  double sumError = 0.0;
+  double maxError = 0.0;
+  double maxErrorX = 0.0;
+  uint64_t over1 = 0;
+  uint64_t over5 = 0;
+  int logged = 0;
+
+  void report(const char *when) {
+    if (samples > 0) {
+      log::info("Prediction check ({}): {} steps compared, mean error {:.2f}, "
+                "max {:.2f} at x={:.0f}, over 1 unit: {}, over 5 units: {}",
+                when, samples, sumError / static_cast<double>(samples),
+                maxError, maxErrorX, over1, over5);
+    }
+    *this = PredictionCheckStats();
+  }
+};
+static PredictionCheckStats g_checkStats;
+
+static const char *gameModeName(PlayerObject *p) {
+  if (p->m_isShip) return "ship";
+  if (p->m_isBird) return "ufo";
+  if (p->m_isBall) return "ball";
+  if (p->m_isDart) return "wave";
+  if (p->m_isRobot) return "robot";
+  if (p->m_isSpider) return "spider";
+  if (p->m_isSwing) return "swing";
+  return "cube";
+}
+
+// Called at the start of each real physics step: the previous step is
+// complete, collisions included.
+static void checkPrediction(PlayerObject *real, PlayerState &state) {
+  uint64_t step = state.realSteps;
+  if (!g_predictionCheck || step == 0) {
+    return;
+  }
+  auto &slot = state.predicted[step % state.predicted.size()];
+  if (slot.step != step || slot.epoch != state.inputEpoch) {
+    return;
+  }
+  slot.step = 0;
+  CCPoint pos = real->getPosition();
+  double dx = static_cast<double>(pos.x) - slot.pos.x;
+  double dy = static_cast<double>(pos.y) - slot.pos.y;
+  double error = std::hypot(dx, dy);
+  if (!std::isfinite(error)) {
+    return;
+  }
+  auto &s = g_checkStats;
+  s.samples++;
+  s.sumError += error;
+  if (error > s.maxError) {
+    s.maxError = error;
+    s.maxErrorX = pos.x;
+  }
+  if (error > 1.0) s.over1++;
+  if (error > 5.0) s.over5++;
+  if (error > 2.0 && s.logged < 40) {
+    s.logged++;
+    log::info("Prediction check: x={:.1f} y={:.1f} error={:.2f} (dx {:.2f}, "
+              "dy {:.2f}) {} steps ahead, mode={} mini={} slope={} "
+              "upsideDown={} speed={:.2f} dashing={} sideways={}",
+              pos.x, pos.y, error, dx, dy, slot.ahead, gameModeName(real),
+              real->m_vehicleSize != 1.0f, real->m_isOnSlope || real->m_wasOnSlope,
+              real->m_isUpsideDown, real->m_playerSpeed, real->m_isDashing,
+              real->m_isSideways);
+  }
+}
 
 // Largest rotation change per frame still treated as continuous motion (more
 // means a mode switch, a snap or a respawn).
@@ -1080,6 +1174,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
     bool m_fakeHitHazard = false;
 
     ~Fields() {
+      g_checkStats.report("level closed");
       cleanUpFakePlayer(m_fakePlayer1);
       cleanUpFakePlayer(m_fakePlayer2);
     }
@@ -1288,6 +1383,13 @@ class $modify(MyBGL, GJBaseGameLayer) {
 
     m_fields->p1.steps = 0;
     m_fields->p2.steps = 0;
+
+    // prediction check: clicks GD is about to process change the path, so
+    // predictions made before them are not compared (only reads the queue)
+    if (!m_queuedButtons.empty()) {
+      m_fields->p1.inputEpoch++;
+      m_fields->p2.inputEpoch++;
+    }
 
     GJBaseGameLayer::update(dt);
 
@@ -1638,6 +1740,27 @@ class $modify(MyBGL, GJBaseGameLayer) {
           int stepsRun = 0;
           bool ignoreHazards = false;
 
+          // Prediction check: only whole steps of a prediction no click has
+          // changed yet line up one to one with GD's own steps (at time warp
+          // 1 or more). Writes only the mod's own record.
+          bool recordCheck = g_predictionCheck &&
+                             stepQuantum() * kPhysicsTps > 0.999;
+          int recordedSteps = 0;
+          auto recordStep = [&]() {
+            recordedSteps++;
+            uint64_t step = state.realSteps + recordedSteps;
+            auto &slot = state.predicted[step % state.predicted.size()];
+            // keep the earliest prediction of a step: it looked furthest
+            // ahead, like the frame that showed it
+            if (slot.step == step && slot.epoch == state.inputEpoch) {
+              return;
+            }
+            slot.step = step;
+            slot.epoch = state.inputEpoch;
+            slot.ahead = recordedSteps;
+            slot.pos = player->getPosition();
+          };
+
           auto updatePlayerStep = [&](double dtFrames) {
             float delta = static_cast<float>(dtFrames);
 
@@ -1711,6 +1834,11 @@ class $modify(MyBGL, GJBaseGameLayer) {
                 }
               }
               stepsRun++;
+              if (recordCheck && chunk == kStepFrames && !state.isDead) {
+                recordStep();
+              } else {
+                recordCheck = false;
+              }
             }
           };
 
@@ -1728,6 +1856,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
               }
 
               currentTime = cmd.m_timestamp;
+              recordCheck = false; // the path from here depends on the click
 
               if (cmd.m_isPush) {
                 extrapolatePushButton(player, cmd.m_button);
@@ -2171,11 +2300,15 @@ class $modify(MyPlayer, PlayerObject) {
       state->prevStepDt = state->stepDt;
       state->stepRot = rotBefore;
       state->stepDt = dt;
+      // the previous physics step is complete here: compare it with what
+      // the prediction drew for it (reads only)
+      checkPrediction(this, *state);
     }
 
     PlayerObject::update(dt);
 
     if (state) {
+      state->realSteps++;
       state->lastTime = getCurrentTimestamp();
       state->lastVel = CCPoint(static_cast<float>(this->getCurrentXVelocity()),
                                static_cast<float>(this->m_yVelocity));
