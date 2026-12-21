@@ -44,15 +44,27 @@ inline TimestampType getCurrentTimestamp() {
 #include <Geode/Geode.hpp>
 #include <cmath>
 
+#ifdef GEODE_IS_ANDROID
+#include <Geode/cocos/platform/android/jni/JniHelper.h>
+#endif
+
 // GD stamps clicks and touches with its own platform clock, which need not be
 // the clock above (on any of the five platforms). Adding this offset maps such
 // a timestamp onto getCurrentTimestamp(). Only the drawn prediction uses it;
-// GD keeps its own timestamps.
+// GD keeps its own timestamps. Called only for a click whose timestamp does
+// not fit the mod's clock, not every frame.
 inline TimestampType inputClockOffset() {
+#ifdef GEODE_IS_ANDROID
+  // on Android GD's clock lives in JniHelper; CCEGLViewProtocol's is not
+  // exported by the game's library
+  double platform = cocos2d::JniHelper::getPlatformTimestamp();
+#else
   auto view = cocos2d::CCEGLView::get();
   if (!view) {
     return 0.0;
   }
-  double offset = getCurrentTimestamp() - view->getPlatformTimestamp();
+  double platform = view->getPlatformTimestamp();
+#endif
+  double offset = getCurrentTimestamp() - platform;
   return std::isfinite(offset) ? offset : 0.0;
 }
