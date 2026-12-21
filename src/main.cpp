@@ -968,10 +968,13 @@ class $modify(MyBGL, GJBaseGameLayer) {
     bool hasOpacity;
   };
 
+  // Each saved node is retained until releaseSavedNodes(), so its pointer
+  // stays valid for the whole draw even if GD removes it meanwhile.
   void saveNodePositionsRecursive(cocos2d::CCNode *node,
                                   std::vector<SavedNodeState> &saved) {
     if (!node)
       return;
+    node->retain();
     unsigned char opacity = 255;
     bool hasOpacity = false;
     if (auto rgba = dynamic_cast<cocos2d::CCRGBAProtocol *>(node)) {
@@ -989,29 +992,31 @@ class $modify(MyBGL, GJBaseGameLayer) {
     }
   }
 
-  void
-  collectAliveNodesRecursive(cocos2d::CCNode *node,
-                             std::unordered_set<cocos2d::CCNode *> &alive) {
-    if (!node)
-      return;
-    alive.insert(node);
-    if (node->getChildren()) {
-      for (auto *child :
-           geode::cocos::CCArrayExt<cocos2d::CCNode *>(node->getChildren())) {
-        collectAliveNodesRecursive(child, alive);
-      }
+  static void releaseSavedNodes(std::vector<SavedNodeState> &saved) {
+    for (const auto &state : saved) {
+      state.node->release();
     }
+    saved.clear();
+  }
+
+  // Whether the node is still in root's tree (root included). Walking up the
+  // parents costs a few steps per node; the old way rebuilt a hash set of the
+  // whole tree on every restore.
+  static bool isInTree(cocos2d::CCNode *node, cocos2d::CCNode *root) {
+    for (auto *n = node; n; n = n->getParent()) {
+      if (n == root)
+        return true;
+    }
+    return false;
   }
 
   void restoreNodePositions(const std::vector<SavedNodeState> &saved,
                             cocos2d::CCNode *root) {
     if (!root)
       return;
-    std::unordered_set<cocos2d::CCNode *> alive;
-    collectAliveNodesRecursive(root, alive);
 
     for (const auto &state : saved) {
-      if (alive.contains(state.node)) {
+      if (isInTree(state.node, root)) {
         state.node->setPosition(state.position);
         state.node->setRotation(state.rotation);
         state.node->setScaleX(state.scaleX);
@@ -1035,6 +1040,14 @@ class $modify(MyBGL, GJBaseGameLayer) {
     double m_teleportYOffset = 0.0;
     double m_frameDt = 0.0;
     FramePacer m_pacer;
+
+    // Buffers the draw reuses every frame, so their memory is allocated once
+    // per level instead of once per frame.
+    std::vector<GameObject *> m_savedSolidObjects;
+    std::vector<GameObject *> m_savedHazardObjects;
+    std::vector<SavedNodeState> m_savedGround1;
+    std::vector<SavedNodeState> m_savedGround2;
+    std::vector<SavedNodeState> m_savedMiddleground;
 
     ~Fields() {
       cleanUpFakePlayer(m_fakePlayer1);
@@ -1172,6 +1185,62 @@ class $modify(MyBGL, GJBaseGameLayer) {
     return std::min(timeWarp, 1.0) / kPhysicsTps;
   }
 
+  // A queued click's time on the mod's clock (getCurrentTimestamp), on every
+  // platform and with or without Click Between Frames. A click still in the
+  // queue was made after the last update began, so a timestamp far from that
+  // is on another clock: it is mapped through GD's platform clock, and if
+  // even that does not fit, the click is taken as made just now. That way a
+  // click is never left out of the prediction because of its clock.
+  double clickTimeOnOurClock(double t, double lastTime, double targetTime,
+                             double offset) {
+    constexpr double kSlackBack = 0.25; // seconds
+    constexpr double kSlackAhead = 0.05;
+    auto plausible = [&](double v) {
+      return std::isfinite(v) && v >= lastTime - kSlackBack &&
+             v <= targetTime + kSlackAhead;
+    };
+    if (plausible(t)) {
+      return t;
+    }
+    double mapped = t + offset;
+    if (plausible(mapped)) {
+      return mapped;
+    }
+    return std::clamp(static_cast<double>(getCurrentTimestamp()), lastTime,
+                      std::max(lastTime, targetTime));
+  }
+
+  // Without Click Between Frames GD itself decides where a queued click takes
+  // effect: with Click Between Steps on, in the physics step its timestamp
+  // falls in, otherwise at the start of the next update. The drawn prediction
+  // applies it at the same place, so the icon reacts in the first frame drawn
+  // after the click and nothing has to be corrected when physics catches up.
+  // GD's queue is only read.
+  template <class Filter>
+  void collectQueuedClicks(std::vector<PlayerButtonCommand> &out,
+                           double lastTime, double targetTime,
+                           double timeScale, Filter &&isTarget) {
+    double step = stepQuantum() / timeScale; // one physics step, in seconds
+    bool perStep = m_clickBetweenSteps && std::isfinite(step) && step > 0.0;
+    double offset = inputClockOffset();
+
+    for (auto cmd : m_queuedButtons) {
+      if (!isTarget(cmd)) {
+        continue;
+      }
+      double t =
+          clickTimeOnOurClock(cmd.m_timestamp, lastTime, targetTime, offset);
+      if (perStep) {
+        double index = std::floor(std::max(0.0, t - lastTime) / step);
+        t = lastTime + (index + 0.5) * step;
+      } else {
+        t = lastTime;
+      }
+      cmd.m_timestamp = t;
+      out.push_back(cmd);
+    }
+  }
+
   void update(float dt) override {
     m_fields->m_frameDt = dt;
     auto playLayer = geode::cast::typeinfo_cast<PlayLayer *>(this);
@@ -1266,8 +1335,9 @@ class $modify(MyBGL, GJBaseGameLayer) {
       return;
     }
 
+    // (the snapshot includes the camera tweens; restoreSimulationState below
+    // puts them back whenever anything here could have changed them)
     GameStateSnapshot origGameState(m_gameState);
-    auto origTweenActions = m_gameState.m_tweenActions;
     auto origCameraOffset = m_gameState.m_cameraOffset;
     auto origCameraZoom = m_gameState.m_cameraZoom;
     auto origCameraAngle = m_gameState.m_cameraAngle;
@@ -1281,10 +1351,12 @@ class $modify(MyBGL, GJBaseGameLayer) {
     // used count are byte-for-byte what the real step left)
     int origSolidCount = m_solidCollisionObjectsCount;
     int origSolidIndex = m_solidCollisionObjectsIndex;
-    std::vector<GameObject *> origSolidObjects = m_solidCollisionObjects;
+    auto &origSolidObjects = m_fields->m_savedSolidObjects;
+    origSolidObjects = m_solidCollisionObjects;
     int origHazardCount = m_hazardCollisionObjectsCount;
     int origHazardIndex = m_hazardCollisionObjectsIndex;
-    std::vector<GameObject *> origHazardObjects = m_hazardCollisionObjects;
+    auto &origHazardObjects = m_fields->m_savedHazardObjects;
+    origHazardObjects = m_hazardCollisionObjects;
     // The extrapolated camera update may recompute the camera box in place.
     // OBB2D is a CCNode, so only its plain geometry fields are copied (copying
     // the node itself would duplicate ref-counted pointers).
@@ -1324,8 +1396,6 @@ class $modify(MyBGL, GJBaseGameLayer) {
         m_cameraObb2->m_center = origCameraObb->center;
       }
     };
-
-    bool hasCBF = !g_cbfSoftToggle || m_clickBetweenSteps;
 
     bool origPlayerDied = m_playerDied;
     bool hasP1 = m_player1 != nullptr;
@@ -1386,9 +1456,12 @@ class $modify(MyBGL, GJBaseGameLayer) {
     GroundState groundState1 = saveGroundState(m_groundLayer);
     GroundState groundState2 = saveGroundState(m_groundLayer2);
 
-    std::vector<SavedNodeState> savedGroundChildren1;
-    std::vector<SavedNodeState> savedGroundChildren2;
-    std::vector<SavedNodeState> savedMiddleground;
+    auto &savedGroundChildren1 = m_fields->m_savedGround1;
+    auto &savedGroundChildren2 = m_fields->m_savedGround2;
+    auto &savedMiddleground = m_fields->m_savedMiddleground;
+    releaseSavedNodes(savedGroundChildren1); // empty unless a draw was cut off
+    releaseSavedNodes(savedGroundChildren2);
+    releaseSavedNodes(savedMiddleground);
 
     saveNodePositionsRecursive(m_groundLayer, savedGroundChildren1);
     saveNodePositionsRecursive(m_groundLayer2, savedGroundChildren2);
@@ -1510,19 +1583,10 @@ class $modify(MyBGL, GJBaseGameLayer) {
           if (dtSeconds < 0.0)
             dtSeconds = 0.0;
 
+          // Stable: a press and a release placed at the same moment (clicks
+          // GD applies at the start of the next update) keep their order.
           std::vector<PlayerButtonCommand> sortedClicks = pendingClicks;
-          if (g_cbfSoftToggle && m_clickBetweenSteps) {
-            double stepDuration = (0.25 / 60.0) / timeScale;
-            for (auto &cmd : sortedClicks) {
-              double elapsed = cmd.m_timestamp - state.lastTime;
-              if (elapsed < 0.0)
-                elapsed = 0.0;
-              int stepIndex = static_cast<int>(elapsed / stepDuration);
-              cmd.m_timestamp =
-                  state.lastTime + (stepIndex + 0.5) * stepDuration;
-            }
-          }
-          std::sort(
+          std::stable_sort(
               sortedClicks.begin(), sortedClicks.end(),
               [](const PlayerButtonCommand &a, const PlayerButtonCommand &b) {
                 return a.m_timestamp < b.m_timestamp;
@@ -1602,11 +1666,14 @@ class $modify(MyBGL, GJBaseGameLayer) {
           };
 
           for (const auto &cmd : sortedClicks) {
-            if (cmd.m_timestamp > currentTime && cmd.m_timestamp < targetTime) {
+            if (cmd.m_timestamp >= currentTime && cmd.m_timestamp < targetTime) {
               double dt = (cmd.m_timestamp - currentTime) * timeScale;
               double dtFrames = dt * 60.0;
 
-              updatePlayerSubstepped(dtFrames);
+              // no zero-length physics step for a click at the start
+              if (dtFrames > 0.0) {
+                updatePlayerSubstepped(dtFrames);
+              }
 
               currentTime = cmd.m_timestamp;
 
@@ -1658,20 +1725,33 @@ class $modify(MyBGL, GJBaseGameLayer) {
       }
 
       std::vector<PlayerButtonCommand> pendingClicks;
-      if (hasCBF) {
-        bool isTwoPlayer = m_levelSettings && m_levelSettings->m_twoPlayerMode;
+      bool isTwoPlayer = m_levelSettings && m_levelSettings->m_twoPlayerMode;
+      auto isTarget = [&](const PlayerButtonCommand &cmd) {
+        return isP2 ? (cmd.m_isPlayer2 || !isTwoPlayer)
+                    : (!cmd.m_isPlayer2 || !isTwoPlayer);
+      };
+      if (cbfActive()) {
+        // Click Between Frames (it exists on all five platforms): every click
+        // at its own timestamp, brought onto the mod's clock first
         if (!collectEarlyClicks(pendingClicks, tCurrentClamped, state.lastTime,
                                 dtSeconds, renderStepSeconds(timeScale), isP2,
                                 isTwoPlayer)) {
-          for (const auto &cmd : m_queuedButtons) {
-            bool isTarget = isP2 ? (cmd.m_isPlayer2 || !isTwoPlayer)
-                                 : (!cmd.m_isPlayer2 || !isTwoPlayer);
-            if (isTarget && cmd.m_timestamp > state.lastTime &&
+          double offset = inputClockOffset();
+          for (auto cmd : m_queuedButtons) {
+            if (!isTarget(cmd)) {
+              continue;
+            }
+            cmd.m_timestamp = clickTimeOnOurClock(
+                cmd.m_timestamp, state.lastTime, tCurrentClamped, offset);
+            if (cmd.m_timestamp >= state.lastTime &&
                 cmd.m_timestamp <= tCurrentClamped) {
               pendingClicks.push_back(cmd);
             }
           }
         }
+      } else {
+        collectQueuedClicks(pendingClicks, state.lastTime, tCurrentClamped,
+                            timeScale, isTarget);
       }
 
       syncFakePlayer(fake, real);
@@ -1731,9 +1811,13 @@ class $modify(MyBGL, GJBaseGameLayer) {
     // Puts back everything the extrapolated updateCamera() moved: the camera
     // fields, the game state (camera tweens included) and every layer the
     // camera drags along.
-    auto restoreCameraVisuals = [&]() {
+    // After the draw the game state is skipped here: restoreSimulationState()
+    // runs right after and restores it anyway (copying it is not free).
+    auto restoreCameraVisuals = [&](bool restoreGameState) {
       restoreCameraState(camState);
-      origGameState.restore(m_gameState);
+      if (restoreGameState) {
+        origGameState.restore(m_gameState);
+      }
 
       if (hasObj) {
         m_objectLayer->setPosition(origObj);
@@ -1839,7 +1923,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
                     std::isfinite(angle) && std::isfinite(camShift) &&
                     camShift <= bound;
         if (!sane) {
-          restoreCameraVisuals();
+          restoreCameraVisuals(true);
           cameraExtrapolated = false;
         }
       }
@@ -1849,11 +1933,16 @@ class $modify(MyBGL, GJBaseGameLayer) {
     GJBaseGameLayer::visit();
 
     if (cameraExtrapolated) {
-      restoreCameraVisuals();
+      // the camera only moves ahead with simulated players, so
+      // restoreSimulationState() always follows and restores the game state
+      restoreCameraVisuals(false);
     }
     if (simulatedP1 || simulatedP2 || cameraExtrapolated) {
       restoreSimulationState();
     }
+    releaseSavedNodes(savedGroundChildren1);
+    releaseSavedNodes(savedGroundChildren2);
+    releaseSavedNodes(savedMiddleground);
 
     // put the real players back exactly as physics left them
     if (hasP1 && simulatedP1) {
@@ -1875,7 +1964,6 @@ class $modify(MyBGL, GJBaseGameLayer) {
 
     m_playerDied = origPlayerDied;
 
-    m_gameState.m_tweenActions = origTweenActions;
     m_resetActiveObjects = origResetActiveObjects;
     if (!cameraExtrapolated) {
       m_gameState.m_cameraOffset = origCameraOffset;
@@ -1906,10 +1994,8 @@ class $modify(MyPlayer, PlayerObject) {
                                Priority::VeryEarly);
     (void)self.setHookPriority("PlayerObject::spiderTestJumpInternal",
                                Priority::VeryEarly);
-#ifdef GEODE_IS_WINDOWS
     (void)self.setHookPriority("PlayerObject::stopDashing",
                                Priority::VeryEarly);
-#endif
   }
 
   void ringJump(RingObject *ring, bool unk) {
@@ -1961,7 +2047,8 @@ class $modify(MyPlayer, PlayerObject) {
     }
   }
 
-#ifdef GEODE_IS_WINDOWS
+  // every platform has this function in the 2.2091 bindings; before, only
+  // Windows sent the fake player through the safe copy
   void stopDashing() {
     if (g_softToggle) {
       PlayerObject::stopDashing();
@@ -1973,7 +2060,6 @@ class $modify(MyPlayer, PlayerObject) {
       PlayerObject::stopDashing();
     }
   }
-#endif
 
   void playDeathEffect() {
     if (g_softToggle) {

@@ -397,13 +397,11 @@ void ringJump(PlayerObject *player, RingObject *ring) {
     player->m_ballSpinning = false;
     player->m_isBallRotating = false;
     player->m_rotationSpeed = 0.0;
-#ifdef GEODE_IS_WINDOWS
+    // (runs on the fake player only; both calls have an address on every
+    // platform in the 2.2091 bindings, so phones no longer skip them)
     player->runNormalRotation(0, 1.0);
-#endif
   } else {
-#ifdef GEODE_IS_WINDOWS
     player->runBallRotation2();
-#endif
   }
 
   cocos2d::CCPoint playerPos = player->getPosition();

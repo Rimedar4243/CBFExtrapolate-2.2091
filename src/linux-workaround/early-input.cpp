@@ -45,6 +45,13 @@ static void hookCbfSoftToggle() {
   }
 }
 
+bool cbfActive() {
+  // mods cannot be loaded at runtime, so this only has to be looked up once
+  static bool const loaded =
+      Loader::get()->getLoadedMod("syzzi.click_between_frames") != nullptr;
+  return loaded && !g_cbfSoftToggle;
+}
+
 void earlyInputSetup() {
   g_wineCbfWorkaround =
       Mod::get()->getSettingValue<bool>("wine-cbf-workaround");

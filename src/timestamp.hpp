@@ -40,3 +40,19 @@ inline TimestampType getCurrentTimestamp() {
 }
 
 #endif
+
+#include <Geode/Geode.hpp>
+#include <cmath>
+
+// GD stamps clicks and touches with its own platform clock, which need not be
+// the clock above (on any of the five platforms). Adding this offset maps such
+// a timestamp onto getCurrentTimestamp(). Only the drawn prediction uses it;
+// GD keeps its own timestamps.
+inline TimestampType inputClockOffset() {
+  auto view = cocos2d::CCEGLView::get();
+  if (!view) {
+    return 0.0;
+  }
+  double offset = getCurrentTimestamp() - view->getPlatformTimestamp();
+  return std::isfinite(offset) ? offset : 0.0;
+}
