@@ -19,16 +19,14 @@ jobs:
           os: windows-latest
           target: Win64
 
-        # macOS and iOS are left out of the build for now; to bring them back,
-        # uncomment these two entries and add "mac" and "ios" to "gd" in
-        # mod.json again.
-        # - name: macOS
-        #   os: macos-15
-        #   target: MacOS
-        #
-        # - name: iOS
-        #   os: macos-15
-        #   target: iOS
+        # Intel runners: the Apple-silicon ones kept these jobs queued
+        - name: macOS
+          os: macos-15-intel
+          target: MacOS
+
+        - name: iOS
+          os: macos-15-intel
+          target: iOS
 
         - name: Android32
           os: ubuntu-latest
