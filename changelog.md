@@ -1,7 +1,8 @@
 # 2.5.5
 - Input latency on every platform (Windows, macOS, Android32, Android64, iOS); only the drawn prediction is changed
   - Without Click Between Frames, a click waiting in GD's queue is drawn where GD will apply it: in its physics step with Click Between Steps on, at the start of the next update otherwise. Before, such clicks could be left out of the prediction until physics caught up
-  - Click and touch timestamps on another clock than the mod's are mapped through GD's platform clock, with or without Click Between Frames, or taken as just made when that is not possible, so a click is never dropped from the prediction because of its clock
+  - On Windows and Android, click and touch timestamps on another clock than the mod's are mapped through GD's platform clock, with or without Click Between Frames, or taken as just made when that is not possible, so a click is never dropped from the prediction because of its clock
+  - On macOS and iOS the prediction uses neither Click Between Frames timestamps nor the clock mapping: every click is drawn where GD's own queue handling puts it, and a click on another clock is taken as just made
   - A press and a release at the same moment keep their order in the prediction
 - Dash orbs and the icon rotation started by an orb are now predicted on every platform, not only on Windows
 - Less work per frame, which matters most at high refresh rates: the draw reuses its buffers instead of allocating them every frame, no longer rebuilds a set of every ground node, and skips a duplicate copy of the game state

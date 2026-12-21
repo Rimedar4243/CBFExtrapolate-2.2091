@@ -1188,7 +1188,8 @@ class $modify(MyBGL, GJBaseGameLayer) {
   // A queued click's time on the mod's clock (getCurrentTimestamp), on every
   // platform and with or without Click Between Frames. A click still in the
   // queue was made after the last update began, so a timestamp far from that
-  // is on another clock: it is mapped through GD's platform clock, and if
+  // is on another clock: it is mapped through GD's platform clock (not on
+  // macOS and iOS, where the offset is 0), and if
   // even that does not fit, the click is taken as made just now. That way a
   // click is never left out of the prediction because of its clock.
   double clickTimeOnOurClock(double t, double lastTime, double targetTime,
@@ -1731,7 +1732,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
                     : (!cmd.m_isPlayer2 || !isTwoPlayer);
       };
       if (cbfActive()) {
-        // Click Between Frames (it exists on all five platforms): every click
+        // Click Between Frames (Windows and Android only): every click
         // at its own timestamp, brought onto the mod's clock first
         if (!collectEarlyClicks(pendingClicks, tCurrentClamped, state.lastTime,
                                 dtSeconds, renderStepSeconds(timeScale), isP2,
