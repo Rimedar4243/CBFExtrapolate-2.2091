@@ -8,7 +8,11 @@
 using namespace geode::prelude;
 
 namespace phys {
+// GD's PlayerObject::flipGravity without its effects
 void flipGravityInner(PlayerObject *player, bool gravity) {
+  if (player->m_isUpsideDown == gravity) {
+    return;
+  }
   bool ignoreUpsideDown =
       player->m_isDart && Bot::get()->replaySystem().m_maintainGravity;
 
@@ -38,6 +42,7 @@ void flipGravityInner(PlayerObject *player, bool gravity) {
 
   player->m_yVelocity = player->m_yVelocity * 0.5;
   player->m_isOnGround = false;
+  player->m_lastGroundedPos = player->m_lastPortalPos;
   if (player->m_isBall) {
     player->m_isRotating = false;
     player->m_isBallRotating = false;
@@ -59,13 +64,18 @@ void flipGravity(PlayerObject *player, bool gravity) {
       !GJBaseGameLayer::get()->m_levelSettings->m_twoPlayerMode) {
     auto p1 = player;
     auto p2 = Bot::get()->trajectory().getOtherPlayer(player);
+    if (!p2) {
+      return;
+    }
     if (!(p1->m_isShip == p2->m_isShip && p1->m_isBall == p2->m_isBall &&
           p1->m_isBird == p2->m_isBird && p1->m_isSpider == p2->m_isSpider &&
           p1->m_isRobot == p2->m_isRobot && p1->m_isSwing == p2->m_isSwing)) {
       return;
     }
 
-    flipGravityInner(p2, !gravity);
+    // The two players are predicted one after the other, so the other one
+    // cannot be flipped here: its own prediction does that at this moment.
+    linkedFlip = {true, !gravity};
   }
 }
 

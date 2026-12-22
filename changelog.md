@@ -7,6 +7,7 @@
 - Mirror portals: the extrapolation keeps running while the level turns over. Before, it was switched off for the whole transition, so the icon, the camera and the level fell back to the physics steps
 - Size portals: the icon is drawn in its new size as soon as the predicted path passes the portal, together with its position, and a rolling ball goes on at the speed of its new size
 - Speed portals: the prediction uses the new speed right after the portal is touched, not one physics step later, together with the jump strength and gravity that belong to it. In dual mode both icons change speed together
+- Gravity and game mode portals: in dual mode a gravity change of one icon is now part of the prediction of the other one too, also when it comes from an orb, a pad or a click, and an icon that follows the other one into its game mode gets the right gravity. Gravity portals that are used up are no longer predicted
 - Teleport portals: the drawn camera now follows a predicted teleport the way the game's camera does, a teleport is no longer undone in the prediction when a wall is touched in the same step, and portals that turn a dash are predicted
 - Teleport portals that redirect or set the speed: the prediction now leaves the portal in the right direction and respects its speed limits
 - Linux (Wine / Proton): the early click display works with the current version of Click Between Frames again

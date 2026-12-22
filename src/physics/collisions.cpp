@@ -239,6 +239,9 @@ void collisionCheckObjects(GJBaseGameLayer *pl, PlayerObject *player,
 
     switch (object->m_objectType) {
     case GameObjectType::InverseGravityPortal:
+      if (!pl->canBeActivatedByPlayer(player, obj)) {
+        break;
+      }
       player->m_lastPortalPos = object->getPosition();
       player->m_lastActivatedPortal = object;
       activateForTrajectory(obj, player);
@@ -249,6 +252,9 @@ void collisionCheckObjects(GJBaseGameLayer *pl, PlayerObject *player,
       playerMaxY = player->getObjectRect().getMaxY();
       break;
     case GameObjectType::NormalGravityPortal:
+      if (!pl->canBeActivatedByPlayer(player, obj)) {
+        break;
+      }
       player->m_lastPortalPos = object->getPosition();
       player->m_lastActivatedPortal = object;
       activateForTrajectory(obj, player);
@@ -259,6 +265,9 @@ void collisionCheckObjects(GJBaseGameLayer *pl, PlayerObject *player,
       playerMaxY = player->getObjectRect().getMaxY();
       break;
     case GameObjectType::GravityTogglePortal:
+      if (!pl->canBeActivatedByPlayer(player, obj)) {
+        break;
+      }
       player->m_lastPortalPos = object->getPosition();
       player->m_lastActivatedPortal = object;
       activateForTrajectory(obj, player);

@@ -1776,13 +1776,17 @@ class $modify(MyBGL, GJBaseGameLayer) {
     PlayerObject *m_fakePlayer2 = nullptr;
     bool m_enableSolidCollisions = true;
     double m_teleportYOffset = 0.0;
-    // A speed portal on the predicted path of P1 / P2, and when it is reached
-    // (on P1's physics clock). GD changes the speed of both players at once.
-    struct SpeedAhead {
+    // What happens on the predicted path of P1 / P2 that also changes the
+    // other player in dual mode, and when (on P1's physics clock): a speed
+    // portal, and a flip while the gravity of the two is linked.
+    struct DualAhead {
       float speed = 0.f;
-      double time = 0.0;
+      double speedTime = 0.0;
+      bool flips = false;
+      bool upsideDown = false; // the other player, after the flip
+      double flipTime = 0.0;
     };
-    std::array<SpeedAhead, 2> m_speedAhead{};
+    std::array<DualAhead, 2> m_dualAhead{};
     double m_frameDt = 0.0;
     FramePacer m_pacer;
     ObjectMotion m_objectMotion;
@@ -2493,24 +2497,49 @@ class $modify(MyBGL, GJBaseGameLayer) {
             player->m_isDead = false;
           };
 
+          // P2 is predicted after P1 and knows this frame's prediction of it;
+          // P1 uses what P2's prediction of the last frame still has ahead.
           bool isP2 = &state == &m_fields->p2;
-          auto &ownSpeed = m_fields->m_speedAhead[isP2 ? 1 : 0];
-          ownSpeed = {};
-          auto otherSpeed = m_fields->m_speedAhead[isP2 ? 0 : 1];
+          auto &own = m_fields->m_dualAhead[isP2 ? 1 : 0];
+          own = {};
+          auto other = m_fields->m_dualAhead[isP2 ? 0 : 1];
           double clock = m_fields->p1.simulated;
-          if (!m_gameState.m_isDualMode || otherSpeed.time <= clock) {
-            otherSpeed = {}; // none, or already part of the real players
+          bool dual = m_gameState.m_isDualMode;
+          if (!dual || other.speedTime <= clock) {
+            other.speed = 0.f; // none, or the real players have it already
           }
+          if (!dual || other.flipTime < clock ||
+              (!isP2 && other.flipTime == clock)) {
+            other.flips = false;
+          }
+          phys::linkedFlip = {};
+
+          auto applyOther = [&]() {
+            if (other.speed != 0.f && other.speedTime <= clock + 1e-9) {
+              phys::applySpeed(player, other.speed);
+              other.speed = 0.f;
+            }
+            // (the clocks of the two differ by microseconds at a click)
+            if (other.flips && other.flipTime <= clock + 1e-4) {
+              phys::flipGravityInner(player, other.upsideDown);
+              other.flips = false;
+            }
+          };
+          auto noteLinkedFlip = [&]() {
+            if (phys::linkedFlip.pending) {
+              own.flips = true;
+              own.upsideDown = phys::linkedFlip.upsideDown;
+              own.flipTime = clock;
+              phys::linkedFlip = {};
+            }
+          };
 
           auto updatePlayerSubstepped = [&](double dtFrames) {
             constexpr double kStepFrames = 0.25;
             double remaining = dtFrames;
             while (remaining > 1e-9) {
               double chunk = std::min(remaining, kStepFrames);
-              if (otherSpeed.speed != 0.f && otherSpeed.time <= clock + 1e-9) {
-                phys::applySpeed(player, otherSpeed.speed);
-                otherSpeed = {};
-              }
+              applyOther();
               clock += chunk / 60.0;
               phys::speedChange = 0.f;
               CCPoint stepStart = player->m_position;
@@ -2518,8 +2547,10 @@ class $modify(MyBGL, GJBaseGameLayer) {
               bool wasWave = player->m_isDart;
               updatePlayerStep(chunk);
               if (phys::speedChange != 0.f) {
-                ownSpeed = {phys::speedChange, clock};
+                own.speed = phys::speedChange;
+                own.speedTime = clock;
               }
+              noteLinkedFlip();
               if (wasWave && player->m_isDart && !player->m_isSideways) {
                 CCPoint moved = player->m_position - stepStart;
                 int sign = verticalSign(moved.y);
@@ -2568,11 +2599,13 @@ class $modify(MyBGL, GJBaseGameLayer) {
               currentTime = cmd.m_timestamp;
               recordCheck = false; // the path from here depends on the click
 
+              applyOther();
               if (cmd.m_isPush) {
                 extrapolatePushButton(player, cmd.m_button);
               } else {
                 extrapolateReleaseButton(player, cmd.m_button);
               }
+              noteLinkedFlip();
             }
           }
 
@@ -3359,7 +3392,7 @@ class $modify(MyPlayLayer, PlayLayer) {
       // the level clock jumps on a reset: resync the presentation clock
       myGL->m_fields->m_pacer.invalidate();
       myGL->m_fields->m_objectMotion.clear();
-      myGL->m_fields->m_speedAhead = {};
+      myGL->m_fields->m_dualAhead = {};
     }
   }
 
