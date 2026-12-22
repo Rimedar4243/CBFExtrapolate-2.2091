@@ -1016,7 +1016,8 @@ static bool isHoldingJump(PlayerObject *p) {
 // Called at the start of each real physics step: the previous step is
 // complete, collisions included.
 static void checkPrediction(PlayerObject *real, PlayerState &state) {
-  if (!g_predictionCheck) {
+  // locked: GD flies the icon into the end of the level, no physics
+  if (!g_predictionCheck || real->m_isLocked) {
     return;
   }
   auto &s = g_checkStats;
@@ -2291,8 +2292,11 @@ class $modify(MyBGL, GJBaseGameLayer) {
             slot.holding = isHoldingJump(player);
             g_checkStats.recorded++;
             // above 240 fps the lead is always a bit short of a whole step
-            slot.pos = stepStart + (player->getPosition() - stepStart) *
-                                       static_cast<float>(1.0 / fraction);
+            slot.pos = player->getPosition();
+            CCPoint moved = slot.pos - stepStart;
+            if (std::hypot(moved.x, moved.y) < 30.f) { // not a teleport
+              slot.pos = stepStart + moved * static_cast<float>(1.0 / fraction);
+            }
           };
 
           auto updatePlayerStep = [&](double dtFrames) {
@@ -2741,7 +2745,8 @@ class $modify(MyBGL, GJBaseGameLayer) {
       }
     }
 
-    if (g_predictionCheck && simulatedP1 && !dead && m_resumeTimer <= 0) {
+    if (g_predictionCheck && simulatedP1 && !dead && m_resumeTimer <= 0 &&
+        !m_player1->m_isLocked) {
       CCPoint drawnCam = m_gameState.m_cameraPosition;
       CCPoint realCam =
           cameraExtrapolated ? camState.cameraPosition : drawnCam;
