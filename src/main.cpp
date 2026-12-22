@@ -45,6 +45,11 @@ static constexpr double kCameraSlack = 5.0;       // units
 static constexpr double kPhysicsTps = 240.0;
 static constexpr int kMaxCameraSteps = 8; // camera updates per drawn frame
 
+// (see below; the file is only on the machine the mod is tested on)
+static bool hasPredictionCheckFile() {
+  return file::readString(Mod::get()->getSaveDir() / "prediction-check").isOk();
+}
+
 $on_mod(Loaded) {
   g_softToggle = Mod::get()->getSettingValue<bool>("soft-toggle");
   (void)listenForSettingChanges<bool>(
@@ -53,8 +58,7 @@ $on_mod(Loaded) {
   // It is turned on by a file named "prediction-check" in the mod's save
   // folder (kept across updates), or by the setting of a private build's
   // mod.json. Read once when the game starts.
-  if (file::readString(Mod::get()->getSaveDir() / "prediction-check")
-          .isOk()) {
+  if (hasPredictionCheckFile()) {
     g_predictionCheck = true;
     log::info("Prediction check is on (prediction-check file in the save "
               "folder)");
@@ -1203,15 +1207,27 @@ static TimingCheck g_timingCheck;
 struct CostCheck {
   struct Cost {
     double snapshot = 0, own = 0, draw = 0; // own includes the snapshot
+    double update = 0, visibility = 0;      // update includes visibility
   };
+  // GD's update runs before the draw it belongs to: noted here until then
+  double update = 0, visibility = 0;
+  double total = 0; // all intervals between two draws, without breaks
 
   uint64_t frames = 0, slow = 0;
   Cost sum, slowSum, last;
   double lastStart = 0, slowTotal = 0, longestOwn = 0, longestDraw = 0;
 
-  void add(double start, const Cost &cost) {
+  void add(double start, Cost cost) {
+    cost.update = update;
+    cost.visibility = visibility;
+    update = visibility = 0;
     double interval = start - lastStart;
+    if (lastStart > 0.0 && interval < 0.25) {
+      total += interval;
+    }
     if (lastStart > 0.0 && interval > 1.0 / 300.0 && interval < 0.25) {
+      slowSum.update += cost.update;
+      slowSum.visibility += cost.visibility;
       slow++;
       slowTotal += interval;
       slowSum.own += last.own;
@@ -1221,6 +1237,8 @@ struct CostCheck {
     sum.snapshot += cost.snapshot;
     sum.own += cost.own;
     sum.draw += cost.draw;
+    sum.update += cost.update;
+    sum.visibility += cost.visibility;
     longestOwn = std::max(longestOwn, cost.own);
     longestDraw = std::max(longestDraw, cost.draw);
     last = cost;
@@ -1237,6 +1255,23 @@ struct CostCheck {
                 slow, slow ? 1e6 * slowTotal / slow : 0.0,
                 slow ? 1e6 * slowSum.own / slow : 0.0,
                 slow ? 1e6 * slowSum.draw / slow : 0.0);
+      // where the whole frame goes; the rest is the graphics card, the
+      // screen, a frame limit and everything outside the level
+      auto split = [](const char *name, uint64_t count, double all,
+                      const Cost &part) {
+        if (count == 0) {
+          return;
+        }
+        double us = 1e6 / static_cast<double>(count);
+        double rest = all - part.update - part.own - part.draw;
+        log::info("Cost check, {} frames ({}): {:.0f} us = GD's update {:.0f} "
+                  "(visible objects {:.0f}) + mod {:.0f} + level drawing "
+                  "{:.0f} + the rest {:.0f}",
+                  name, count, us * all, us * part.update, us * part.visibility,
+                  us * part.own, us * part.draw, us * rest);
+      };
+      split("all", frames, total, sum);
+      split("slow", slow, slowTotal, slowSum);
     }
     *this = CostCheck();
   }
@@ -1492,7 +1527,7 @@ static bool platformerStep(PlayerObject *player, const PlayerState &state,
   auto steady = [](float a, float b) {
     return a * b > 0.f ? (std::fabs(a) < std::fabs(b) ? a : b) : 0.f;
   };
-  perStep = {steady(now.x, before.x), steady(now.y, before.y)};
+  perStep = CCPoint(steady(now.x, before.x), steady(now.y, before.y));
   return true;
 }
 
@@ -2302,7 +2337,11 @@ class $modify(MyBGL, GJBaseGameLayer) {
     m_fields->p1.steps = 0;
     m_fields->p2.steps = 0;
 
+    double updateStart = g_predictionCheck ? getCurrentTimestamp() : 0.0;
     GJBaseGameLayer::update(dt);
+    if (g_predictionCheck) {
+      g_costCheck.update += getCurrentTimestamp() - updateStart;
+    }
 
     for (int i = 0; i < 2; ++i) {
       auto &state = (i == 0) ? m_fields->p1 : m_fields->p2;
@@ -3675,6 +3714,20 @@ class $modify(MyPlayLayer, PlayLayer) {
     (void)self.setHookPriority("PlayLayer::delayedResetLevel",
                                Priority::VeryEarly);
     (void)self.setHookPriority("PlayLayer::fullReset", Priority::VeryEarly);
+    // only for the cost check: not hooked at all without its file
+    if (!hasPredictionCheckFile()) {
+      if (auto hook = self.getHook("PlayLayer::updateVisibility")) {
+        hook.unwrap()->setAutoEnable(false);
+      }
+    }
+  }
+
+  void updateVisibility(float dt) override {
+    double begin = g_predictionCheck ? getCurrentTimestamp() : 0.0;
+    PlayLayer::updateVisibility(dt);
+    if (g_predictionCheck) {
+      g_costCheck.visibility += getCurrentTimestamp() - begin;
+    }
   }
 
   // 2.2091 dropped the `useReplay` parameter of PlayLayer::init
