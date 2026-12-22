@@ -509,6 +509,7 @@ struct PlayerState {
     CCPoint pos;
     CCPoint robPos;
     double frames;
+    int cameraCue; // what a teleport portal passed here does to the camera
   };
   std::array<PathPoint, 48> path{};
   int pathCount = 0;
@@ -727,6 +728,16 @@ static CameraCheck g_cameraCheck;
 // again with every step. What GD moved in the last step is noted here (read
 // only), and for the draw the visible objects are moved ahead like the camera.
 struct ObjectMotion {
+  // How the transition of a mirror portal draws the level: everything is on
+  // its way (turn: 0 to 1) to its mirror image around the middle of the
+  // screen. The same calculation as in GD's update / screenFlipObject.
+  struct MirrorView {
+    double turn = 0.0;
+    double center = 0.0;
+
+    double offset(double x) const { return 2.0 * turn * (center - x); }
+  };
+
   struct Group {
     Ref<CCArray> objects;
     uint64_t step = 0;
@@ -821,7 +832,40 @@ struct ObjectMotion {
     return (leader ? leader->ahead : 0.0) + steady * std::min(steps, 2.0);
   }
 
-  void shift(CCPoint playerAhead, CCPoint cameraAhead, double steps) {
+  // The mirror portal's transition moves every active object towards its
+  // mirrored place, depending on the camera and on how far the transition is.
+  // GD did that for the last physics step; this brings the objects to where
+  // they belong for the camera and the transition the frame is drawn with.
+  void mirror(const auto &objects, int count,
+              const MirrorView &real, const MirrorView &drawn) {
+    size_t size = std::min(objects.size(),
+                           static_cast<size_t>(std::max(count, 0)));
+    for (size_t i = 0; i < size; ++i) {
+      GameObject *object = objects[i];
+      if (!object || !object->isVisible() || !object->getParent()) {
+        continue;
+      }
+      CCPoint position = object->getPosition();
+      double x = object->m_positionX; // its place in the level, not mirrored
+      double before = real.offset(x);
+      // the few objects GD leaves out of the transition stay out of it
+      if (std::fabs(position.x - x) < 0.01 && std::fabs(before) > 1.0) {
+        continue;
+      }
+      double move = drawn.offset(x) - before;
+      if (!std::isfinite(move) || std::fabs(move) < 0.01) {
+        continue;
+      }
+      shifted.push_back({object, position});
+      object->GameObject::setPosition(
+          {position.x + static_cast<float>(move), position.y});
+    }
+  }
+
+  // xScale: how the mirror transition draws a movement to the right, from 1
+  // (as it is) to -1 (fully mirrored)
+  void shift(CCPoint playerAhead, CCPoint cameraAhead, double steps,
+             double xScale) {
     playerX.ahead = playerAhead.x;
     playerY.ahead = playerAhead.y;
     cameraX.ahead = cameraAhead.x;
@@ -833,7 +877,7 @@ struct ObjectMotion {
           (std::fabs(x) < 0.01 && std::fabs(y) < 0.01)) {
         continue;
       }
-      CCPoint offset = {static_cast<float>(x), static_cast<float>(y)};
+      CCPoint offset = {static_cast<float>(x * xScale), static_cast<float>(y)};
       CCArray *objects = group->objects;
       for (unsigned int i = 0; i < objects->count(); ++i) {
         auto object = static_cast<GameObject *>(objects->objectAtIndex(i));
@@ -849,7 +893,7 @@ struct ObjectMotion {
     }
   }
 
-  // last one first: an object in two moving groups was moved twice
+  // last one first: an object can have been moved more than once
   void restore() {
     for (auto it = shifted.rbegin(); it != shifted.rend(); ++it) {
       it->object->GameObject::setPosition(it->position);
@@ -1294,6 +1338,11 @@ static void syncFakeMovementState(PlayerObject *fake, PlayerObject *real) {
 static void syncFakePlayer(PlayerObject *fake, PlayerObject *real) {
   if (!fake || !real)
     return;
+  // the last prediction went through a size portal: back to the real size
+  // without the portal effects GD's own function would show
+  if (fake->m_vehicleSize != real->m_vehicleSize) {
+    phys::togglePlayerScale(fake, real->m_vehicleSize != 1.f);
+  }
   fake->copyAttributes(real);
   syncFakeMovementState(fake, real);
 
@@ -1513,6 +1562,26 @@ class $modify(MyBGL, GJBaseGameLayer) {
     m_gameState.m_cameraAngle = state.cameraAngle;
   }
 
+  // the tween that turns the level over after a mirror portal
+  static constexpr int kMirrorTween = 7;
+
+  static bool isMirrorTurning(float progress) {
+    return progress > 0.f && progress < 1.f;
+  }
+
+  ObjectMotion::MirrorView mirrorView() {
+    ObjectMotion::MirrorView view;
+    float progress = m_gameState.m_levelFlipProgress;
+    float zoom = m_gameState.m_cameraZoom;
+    if (isMirrorTurning(progress) && zoom > 0.f) {
+      view.turn = m_cameraFlip == -1.f ? 1.0 - progress : progress;
+      view.center =
+          m_gameState.m_cameraPosition.x +
+          0.5 * CCDirector::sharedDirector()->getWinSize().width / zoom;
+    }
+    return view;
+  }
+
   struct GroundState {
     float x;
     float y;
@@ -1722,10 +1791,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
       return;
     }
     if (isFakePlayer(player)) {
-      double yBefore = player->getPositionY();
       phys::teleportPlayer(this, obj, player);
-      double yAfter = player->getPositionY();
-      m_fields->m_teleportYOffset += (yAfter - yBefore);
     } else {
       GJBaseGameLayer::teleportPlayer(obj, player);
     }
@@ -1981,12 +2047,18 @@ class $modify(MyBGL, GJBaseGameLayer) {
                           ->getRunningScene()
                           ->getChildByType<PauseLayer>(0) != nullptr;
 
-    bool flipping = playLayer->isFlipping();
-
-    if (g_softToggle || paused || isPlatformer || flipping) {
+    if (g_softToggle || paused || isPlatformer) {
       GJBaseGameLayer::visit();
       return;
     }
+
+    // While a mirror portal turns the level, GD keeps the icon and the
+    // objects at their place on the way to the mirrored level, and the
+    // player's place in the level only in m_position.
+    bool mirroring = m_gameState.m_tweenActions.find(kMirrorTween) !=
+                         m_gameState.m_tweenActions.end() ||
+                     isMirrorTurning(m_gameState.m_levelFlipProgress);
+    ObjectMotion::MirrorView realMirror = mirrorView();
 
     // (the snapshot includes the camera tweens; restoreSimulationState below
     // puts them back whenever anything here could have changed them)
@@ -2330,9 +2402,11 @@ class $modify(MyBGL, GJBaseGameLayer) {
             float yBefore = player->getPositionY();
             double yVelBefore = player->m_yVelocity;
             m_fields->m_teleportYOffset = 0.0;
+            phys::teleported = {};
 
             this->checkCollisions(player, delta, true);
             phys::checkSpawnObjects(this, player);
+            m_fields->m_teleportYOffset += phys::teleported.y;
             if (!player->m_isOnSlope && player->m_stateDartSlide <= 0) {
               float yAfter = player->getPositionY();
               float pushOutY = yAfter - yBefore - m_fields->m_teleportYOffset;
@@ -2379,10 +2453,12 @@ class $modify(MyBGL, GJBaseGameLayer) {
               if (state.pathCount == static_cast<int>(state.path.size())) {
                 auto &last = state.path.back(); // full: stretch the last piece
                 last = {player->getPosition(), player->m_position,
-                        last.frames + chunk};
+                        last.frames + chunk,
+                        last.cameraCue | phys::teleported.cameraCue};
               } else {
-                state.path[state.pathCount++] = {player->getPosition(),
-                                                 player->m_position, chunk};
+                state.path[state.pathCount++] = {
+                    player->getPosition(), player->m_position, chunk,
+                    phys::teleported.cameraCue};
               }
               remaining -= chunk;
               if (m_fields->m_fakeHitHazard) {
@@ -2440,6 +2516,8 @@ class $modify(MyBGL, GJBaseGameLayer) {
     float origP2RotY = 0.f;
     bool rotatedP1 = false;
     bool rotatedP2 = false;
+    bool resizedP1 = false;
+    bool resizedP2 = false;
     // the wave trail's live end, as GD left it (it is moved with the icon)
     CCPoint origP1TrailEnd = {0, 0};
     CCPoint origP2TrailEnd = {0, 0};
@@ -2465,6 +2543,10 @@ class $modify(MyBGL, GJBaseGameLayer) {
       double tCurrentClamped = state.lastTime + dtSeconds;
 
       if (!(dtSeconds >= 0.0 && dtSeconds < 2.0)) {
+        return;
+      }
+      // GD does not keep a locked player's place in the level up to date
+      if (mirroring && real->m_isLocked) {
         return;
       }
 
@@ -2499,6 +2581,16 @@ class $modify(MyBGL, GJBaseGameLayer) {
       }
 
       syncFakePlayer(fake, real);
+      if (mirroring) {
+        // the prediction starts from the player's place in the level
+        double back = real->m_position.x - real->getPositionX();
+        fake->setPosition(real->m_position);
+        if (std::fabs(real->m_positionX - real->getPositionX()) < 0.01) {
+          fake->m_positionX = real->m_positionX + back;
+          fake->m_unmodifiedPositionX =
+              real->m_unmodifiedPositionX + static_cast<float>(back);
+        }
+      }
 
       CCPoint &origPos = isP2 ? origP2 : origP1;
       CCPoint &origRob = isP2 ? origP2Rob : origP1Rob;
@@ -2529,6 +2621,17 @@ class $modify(MyBGL, GJBaseGameLayer) {
       real->CCNode::setPosition(fakePos);
       real->m_position = fakeRobPos;
 
+      // A size portal on the predicted path: the drawn position is already
+      // that of the new size, so the icon is drawn in it too. CCSprite's
+      // setters change the drawing only, not the hitbox.
+      if (real->m_vehicleSize > 0.f && fake->m_vehicleSize > 0.f &&
+          fake->m_vehicleSize != real->m_vehicleSize) {
+        float scale = fake->m_vehicleSize / real->m_vehicleSize;
+        real->CCSprite::setScaleX((isP2 ? origP2ScaleX : origP1ScaleX) * scale);
+        real->CCSprite::setScaleY((isP2 ? origP2ScaleY : origP1ScaleY) * scale);
+        (isP2 ? resizedP2 : resizedP1) = true;
+      }
+
       // The wave trail is drawn from its points to a live end GD places on
       // the player at each physics step, and its scheduled rebuild ran before
       // this draw. Without this the icon is drawn ahead of the trail's end,
@@ -2536,8 +2639,9 @@ class $modify(MyBGL, GJBaseGameLayer) {
       // amount as the icon, with a point wherever the predicted path turns on
       // the way, and the trail's drawing is rebuilt; all of it is put back
       // after the draw. The player's state is untouched.
+      // (GD lets go of the trails while a mirror portal turns the level.)
       HardStreak *trail = real->m_waveTrail;
-      if (real->m_isDart && trail && trail->m_drawStreak &&
+      if (!mirroring && real->m_isDart && trail && trail->m_drawStreak &&
           trail->m_pointArray && trail->m_pointArray->count() > 0) {
         CCPoint shift = fakeRobPos - origRob;
         if (std::isfinite(shift.x) && std::isfinite(shift.y) &&
@@ -2557,7 +2661,8 @@ class $modify(MyBGL, GJBaseGameLayer) {
       }
 
       // the icon trail (every game mode) and the ship / UFO / swing fire
-      {
+      // (at a mirror portal: below, once the camera is known)
+      if (!mirroring) {
         CCPoint shift = fakeRobPos - origRob;
         if (std::isfinite(shift.x) && std::isfinite(shift.y) &&
             (shift.x != 0.f || shift.y != 0.f)) {
@@ -2671,11 +2776,41 @@ class $modify(MyBGL, GJBaseGameLayer) {
         // each with the icon where it is in that step. One long step would
         // ease too far, more so the longer the lead (low refresh rates).
         // GD gives the tweens seconds but the camera 60ths of a second.
-        auto stepCamera = [&](double frames) {
+        auto stepCamera = [&](double frames, int cameraCue) {
+          // what GD does to the camera when the player uses a teleport portal
+          if (cameraCue & phys::kCameraEase) {
+            m_gameState.m_teleportCameraEaseTimer = 0.5f;
+          }
+          if (cameraCue & phys::kCameraInstant) {
+            m_gameState.m_instantExitStaticCameraX = true;
+            m_gameState.m_instantExitStaticCameraY = true;
+          }
+          if ((cameraCue & phys::kCameraCheckLimit) &&
+              m_gameState.m_staticCameraActive.y == 0.f &&
+              !m_player1->m_isSideways) {
+            // out of view after the teleport: the camera jumps there
+            float margin = (cameraCue & phys::kCameraEase) ? 180.f : 60.f;
+            float height = CCDirector::sharedDirector()->getWinSize().height;
+            float y = m_player1->getPositionY();
+            float bottom = m_gameState.m_cameraPosition.y;
+            if (y > bottom + height + margin || y < bottom - margin) {
+              m_gameState.m_instantExitStaticCameraY = true;
+              this->updateCamera(0.f);
+            }
+          }
 #ifndef GEODE_IS_IOS
           // GJGameState::updateTweenActions has no iOS address in the 2.2091
           // bindings yet; there the camera tweens just are not extrapolated
+          float mirrorBefore = m_gameState.m_levelFlipProgress;
           m_gameState.updateTweenActions(static_cast<float>(frames / 60.0));
+          // Never to the end of a mirror portal's transition: there GD turns
+          // the level over for real, which only its own update may do.
+          float &mirrorNow = m_gameState.m_levelFlipProgress;
+          if (mirrorNow != mirrorBefore && !isMirrorTurning(mirrorNow)) {
+            mirrorNow = std::fabs(mirrorNow - mirrorBefore) > 0.5f
+                            ? mirrorBefore
+                            : (mirrorNow >= 1.f ? 0.9999f : 0.0001f);
+          }
 #endif
           this->updateCamera(static_cast<float>(frames));
         };
@@ -2687,14 +2822,16 @@ class $modify(MyBGL, GJBaseGameLayer) {
           // a very long lead (below 30 fps) takes two steps or more at once
           int stride = (path.pathCount + kMaxCameraSteps - 1) / kMaxCameraSteps;
           double frames = 0.0;
+          int cameraCue = 0;
           for (int i = 0; i < path.pathCount; ++i) {
             frames += path.path[i].frames;
+            cameraCue |= path.path[i].cameraCue;
             if ((i + 1) % stride != 0 && i + 1 < path.pathCount) {
               continue;
             }
             m_player1->CCNode::setPosition(path.path[i].pos);
             m_player1->m_position = path.path[i].robPos;
-            stepCamera(frames);
+            stepCamera(frames, cameraCue);
             if (g_predictionCheck && i == 0 && frames >= 0.2 &&
                 frames <= 0.25) {
               g_cameraCheck.predicted(path.realSteps + 1, camBefore,
@@ -2702,11 +2839,12 @@ class $modify(MyBGL, GJBaseGameLayer) {
                                       0.25 / frames);
             }
             frames = 0.0;
+            cameraCue = 0;
           }
           m_player1->CCNode::setPosition(drawnPos);
           m_player1->m_position = drawnRob;
         } else {
-          stepCamera(advanceSeconds * 60.0);
+          stepCamera(advanceSeconds * 60.0, 0);
         }
         g_extrapolating = false;
 
@@ -2719,16 +2857,15 @@ class $modify(MyBGL, GJBaseGameLayer) {
                                      static_cast<double>(camAfter.y - camBefore.y));
         double playerShift = 0.0;
         if (simulatedP1) {
-          CCPoint p = m_player1->getPosition();
-          playerShift = std::hypot(static_cast<double>(p.x - origP1.x),
-                                   static_cast<double>(p.y - origP1.y));
+          CCPoint p = m_player1->getPosition() - (mirroring ? origP1Rob : origP1);
+          playerShift =
+              std::hypot(static_cast<double>(p.x), static_cast<double>(p.y));
         }
         if (simulatedP2 && m_player2) {
-          CCPoint p = m_player2->getPosition();
-          playerShift =
-              std::max(playerShift,
-                       std::hypot(static_cast<double>(p.x - origP2.x),
-                                  static_cast<double>(p.y - origP2.y)));
+          CCPoint p = m_player2->getPosition() - (mirroring ? origP2Rob : origP2);
+          playerShift = std::max(playerShift,
+                                 std::hypot(static_cast<double>(p.x),
+                                            static_cast<double>(p.y)));
         }
         double bound = 2.0 * playerShift + kMaxCameraSpeed * advanceSeconds +
                        kCameraSlack;
@@ -2745,8 +2882,43 @@ class $modify(MyBGL, GJBaseGameLayer) {
       }
     }
 
+    CCPoint aheadP1 = {0, 0}; // how far ahead P1 is, in the level
+    if (simulatedP1) {
+      aheadP1 = m_player1->getPosition() - (mirroring ? origP1Rob : origP1);
+    }
+
+    // The icons at their place on the way to the mirrored level, for the
+    // camera and the transition this frame is drawn with. Like GD, both
+    // players move by what player 1 has to.
+    ObjectMotion::MirrorView drawnMirror = mirrorView();
+    if (mirroring && (simulatedP1 || simulatedP2)) {
+      double x = simulatedP1 || !hasP1 ? 0.0 : m_player1->m_position.x;
+      if (simulatedP1) {
+        x = m_player1->getPositionX();
+      }
+      float offset = static_cast<float>(drawnMirror.offset(x));
+      auto mirrorIcon = [&](PlayerObject *player, const CCPoint &before,
+                            StreakHead *heads) {
+        CCPoint drawn = player->getPosition();
+        drawn.x += offset;
+        if (!std::isfinite(drawn.x)) {
+          drawn = before;
+        }
+        player->CCNode::setPosition(drawn);
+        CCPoint shift = drawn - before;
+        shiftStreakHead(player->m_regularTrail, shift, heads[0]);
+        shiftStreakHead(player->m_shipStreak, shift, heads[1]);
+      };
+      if (simulatedP1) {
+        mirrorIcon(m_player1, origP1, streakHeads);
+      }
+      if (simulatedP2) {
+        mirrorIcon(m_player2, origP2, streakHeads + 2);
+      }
+    }
+
     if (g_predictionCheck && simulatedP1 && !dead && m_resumeTimer <= 0 &&
-        !m_player1->m_isLocked) {
+        !mirroring && !m_player1->m_isLocked) {
       CCPoint drawnCam = m_gameState.m_cameraPosition;
       CCPoint realCam =
           cameraExtrapolated ? camState.cameraPosition : drawnCam;
@@ -2765,9 +2937,14 @@ class $modify(MyBGL, GJBaseGameLayer) {
     double objectTime = 0.0;
     if (cameraExtrapolated && simulatedP1) {
       double begin = g_predictionCheck ? getCurrentTimestamp() : 0.0;
-      objectMotion.shift(m_player1->getPosition() - origP1,
+      if (mirroring) {
+        objectMotion.mirror(m_activeObjects, m_activeObjectsCount, realMirror,
+                            drawnMirror);
+      }
+      objectMotion.shift(aheadP1,
                          m_gameState.m_cameraPosition - camState.cameraPosition,
-                         renderAdvanceSeconds() * kPhysicsTps);
+                         renderAdvanceSeconds() * kPhysicsTps,
+                         1.0 - 2.0 * drawnMirror.turn);
       if (g_predictionCheck) {
         objectTime = getCurrentTimestamp() - begin;
       }
@@ -2806,6 +2983,10 @@ class $modify(MyBGL, GJBaseGameLayer) {
         m_player1->CCSprite::setRotationX(origP1RotX);
         m_player1->CCSprite::setRotationY(origP1RotY);
       }
+      if (resizedP1) {
+        m_player1->CCSprite::setScaleX(origP1ScaleX);
+        m_player1->CCSprite::setScaleY(origP1ScaleY);
+      }
     }
     for (auto &head : streakHeads) {
       restoreStreakHead(head);
@@ -2830,6 +3011,10 @@ class $modify(MyBGL, GJBaseGameLayer) {
       if (rotatedP2) {
         m_player2->CCSprite::setRotationX(origP2RotX);
         m_player2->CCSprite::setRotationY(origP2RotY);
+      }
+      if (resizedP2) {
+        m_player2->CCSprite::setScaleX(origP2ScaleX);
+        m_player2->CCSprite::setScaleY(origP2ScaleY);
       }
     }
 
@@ -3080,6 +3265,15 @@ class $modify(MyPlayLayer, PlayLayer) {
       myGL->m_fields->m_pacer.invalidate();
       myGL->m_fields->m_objectMotion.clear();
     }
+  }
+
+  // turns the artwork over at the end of a mirror portal's transition; the
+  // extrapolated camera must never do that
+  void flipArt(bool flip) override {
+    if (g_extrapolating && !g_softToggle) {
+      return;
+    }
+    PlayLayer::flipArt(flip);
   }
 
   void destroyPlayer(PlayerObject *player, GameObject *object) override {

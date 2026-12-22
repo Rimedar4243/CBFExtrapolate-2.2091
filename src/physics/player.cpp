@@ -446,6 +446,16 @@ void togglePlayerScale(PlayerObject *player, bool smallSize) {
   player->m_spriteHeightScale = player->m_vehicleSize;
   player->setScaleX(player->m_vehicleSize);
   player->setScaleY(player->m_vehicleSize);
+
+  // a rolling ball goes on at the speed of its new size
+  if (player->m_isBall && player->m_isRotating && !player->m_isLocked &&
+      !player->m_isDashing) {
+    player->m_isRotating = false;
+    player->m_ballSpinning = false;
+    player->m_isBallRotating = false;
+    player->m_rotationSpeed = 0.0;
+    player->runBallRotation(1.0);
+  }
 }
 
 } // namespace phys

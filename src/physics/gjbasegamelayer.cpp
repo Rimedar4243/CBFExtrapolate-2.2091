@@ -59,6 +59,38 @@ void redirectPlayerForce(PlayerObject *player, float rotation, float modifier,
   }
 }
 
+// Teleport portals with "redirect dash": GD turns a running dash into the
+// direction the portal faces.
+static void redirectDash(PlayerObject *player, float rotation) {
+  float x = static_cast<float>(player->m_dashX);
+  float y = static_cast<float>(player->m_dashY);
+
+  float turn = rotation * 0.017453292f - std::atan2(y, x);
+  float c = std::cos(turn);
+  float s = std::sin(turn);
+  float newX = x * c - y * s;
+  float newY = x * s + y * c;
+
+  int angle = static_cast<int>(-(std::atan2(newY, newX) * 57.29578f));
+  if (player->m_isSideways) {
+    angle -= 90;
+    std::swap(newX, newY);
+  }
+  angle %= 360;
+  if (angle < 0) {
+    angle += 360;
+  }
+
+  player->m_dashAngle = -angle;
+  player->m_dashX = newX;
+  player->m_dashY = newY;
+  if (newX < 0.f) {
+    player->doReversePlayer(!player->m_isSideways);
+  } else if (newX > 0.f) {
+    player->doReversePlayer(player->m_isSideways);
+  }
+}
+
 // this function is a nightmare
 void teleportPlayer(GJBaseGameLayer *pl, TeleportPortalObject *object,
                     PlayerObject *player) {
@@ -68,6 +100,7 @@ void teleportPlayer(GJBaseGameLayer *pl, TeleportPortalObject *object,
     return;
   }
   player->m_wasTeleported = true;
+  float yBefore = player->getPositionY();
 
   // Computed locally: the portal is a real level object and must not be
   // written to by the visual simulation.
@@ -208,6 +241,21 @@ void teleportPlayer(GJBaseGameLayer *pl, TeleportPortalObject *object,
 
   if (object->m_snapGround) {
     player->m_lastGroundedPos = player->getPosition();
+  }
+
+  if (player->m_isDashing && object->m_redirectDash) {
+    redirectDash(player, forceRelated);
+  }
+
+  if (destination) {
+    teleported.y += player->getPositionY() - yBefore;
+    teleported.cameraCue |= kCameraCheckLimit;
+    if (object->m_teleportEase) {
+      teleported.cameraCue |= kCameraEase;
+    }
+    if (object->m_instantCamera) {
+      teleported.cameraCue |= kCameraInstant;
+    }
   }
 }
 } // namespace phys
