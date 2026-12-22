@@ -8,12 +8,6 @@
 
 namespace phys {
 
-int checkPlayerCollisions(GJBaseGameLayer *gameLayer, PlayerObject *player);
-int collidedWithObjectInternal(PlayerObject *player, float dt,
-                               GameObject *object, cocos2d::CCRect *p4,
-                               bool p5);
-void preSlopeCollision(PlayerObject *player, float dt, GameObject *slope);
-void collidedWithSlopeInternal(PlayerObject *player);
 void activateForTrajectory(EffectGameObject *obj, PlayerObject *player);
 
 inline bool activatingPortal(GJBaseGameLayer *pl, PlayerObject *player,
@@ -93,41 +87,6 @@ inline bool activatingPortal(GJBaseGameLayer *pl, PlayerObject *player,
 
 void bumpPlayerFromGJBGL(GJBaseGameLayer *pl, PlayerObject *player,
                          EffectGameObject *object);
-
-// int handleRotatedCollisionInternal(
-//     PlayerObject* player,
-//     float dt,
-//     GameObject* object,
-//     cocos2d::CCRect* rect,
-//     bool p3,
-//     bool p4,
-//     bool isSlope
-// ) {
-//     cocos2d::CCPoint p1 = player->getPosition();
-//     player->rotateGameplayObject(object);
-//     for (auto& obj : player->m_maybeRotatedObjectsMap) {
-//         player->rotateGameplayObject(obj.second);
-//     }
-
-//     int ret = 0;
-//     if (isSlope) {
-//         player->collidedWithSlopeInternal(dt, object, p4);
-//     } else {
-//         ret = player->collidedWithObjectInternal(dt, object, *rect, p3);
-//     }
-
-//     cocos2d::CCPoint newPos = {
-//         player->getPosition().y - p1.y + p1.x,
-//         p1.y - player->getPosition().x + p1.x,
-//     };
-//     player->setPosition(newPos);
-//     player->unrotateGameplayObject(object);
-//     for (auto& obj : player->m_maybeRotatedObjectsMap) {
-//         player->unrotateGameplayObject(obj.second);
-//     }
-
-//     return ret;
-// }
 
 void collisionCheckObjects(GJBaseGameLayer *pl, PlayerObject *player,
                            std::vector<GameObject *> *objects, int objectCount,

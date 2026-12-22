@@ -43,6 +43,7 @@ static constexpr double kMaxFallbackInterval = 1.0 / 30.0;
 static constexpr double kMaxCameraSpeed = 6000.0; // units per update-second
 static constexpr double kCameraSlack = 5.0;       // units
 static constexpr double kPhysicsTps = 240.0;
+static constexpr int kMaxCameraSteps = 8; // camera updates per drawn frame
 
 $on_mod(Loaded) {
   g_softToggle = Mod::get()->getSettingValue<bool>("soft-toggle");
@@ -502,6 +503,16 @@ struct PlayerState {
   // the last prediction ran into a hazard or a wall (prediction check only)
   bool hitAhead = false;
 
+  // Where the prediction went, one entry per simulated piece (a physics step,
+  // or less at a click and at the end): the camera is stepped along it.
+  struct PathPoint {
+    CCPoint pos;
+    CCPoint robPos;
+    double frames;
+  };
+  std::array<PathPoint, 48> path{};
+  int pathCount = 0;
+
   // Where the predicted wave changed direction, as offsets from the real
   // position: the drawn trail turns there instead of cutting the corner.
   std::array<CCPoint, 8> turns{};
@@ -655,6 +666,59 @@ struct LeadCheck {
   }
 };
 static LeadCheck g_leadCheck;
+
+// Prediction check, camera part: where the prediction put the camera one
+// physics step ahead, against where GD really moved it. Reads only.
+struct CameraCheck {
+  uint64_t step = 0;
+  CCPoint expected = {0, 0};
+  uint64_t samples = 0, overHalf = 0;
+  double sumX = 0, sumY = 0, maxX = 0, maxY = 0;
+  float maxYAt = 0;
+
+  void predicted(uint64_t atStep, CCPoint from, CCPoint to, double scale) {
+    if (step == atStep) {
+      return;
+    }
+    step = atStep;
+    expected = from + (to - from) * static_cast<float>(scale);
+  }
+
+  void compare(uint64_t realStep, CCPoint cam) {
+    if (step == 0 || step != realStep) {
+      return;
+    }
+    step = 0;
+    double dx = std::fabs(static_cast<double>(cam.x) - expected.x);
+    double dy = std::fabs(static_cast<double>(cam.y) - expected.y);
+    if (!std::isfinite(dx) || !std::isfinite(dy)) {
+      return;
+    }
+    samples++;
+    sumX += dx;
+    sumY += dy;
+    maxX = std::max(maxX, dx);
+    if (dy > maxY) {
+      maxY = dy;
+      maxYAt = cam.x;
+    }
+    if (dx > 0.5 || dy > 0.5) {
+      overHalf++;
+    }
+  }
+
+  void report() {
+    if (samples > 0) {
+      log::info("Camera check: {} steps, average error x {:.3f} y {:.3f}, "
+                "worst x {:.2f} y {:.2f} (at camera x={:.0f}), over 0.5: {}",
+                samples, sumX / samples, sumY / samples, maxX, maxY, maxYAt,
+                overHalf);
+    }
+    *this = CameraCheck();
+  }
+};
+
+static CameraCheck g_cameraCheck;
 
 // A motion streak (the icon trail, the ship / UFO / swing fire) is drawn
 // from vertices built in its scheduled update, which ends at the player's
@@ -1381,6 +1445,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
         g_leadCheck.reset();
       }
       g_checkStats.report("level closed");
+      g_cameraCheck.report();
       cleanUpFakePlayer(m_fakePlayer1);
       cleanUpFakePlayer(m_fakePlayer2);
     }
@@ -1842,6 +1907,10 @@ class $modify(MyBGL, GJBaseGameLayer) {
 
     float xSign = (hasObj && m_objectLayer->getScaleX() < 0) ? -1 : 1;
     bool dead = m_playerDied;
+    if (g_predictionCheck && !dead) {
+      g_cameraCheck.compare(m_fields->p1.realSteps,
+                            m_gameState.m_cameraPosition);
+    }
 
     auto &pacer = m_fields->m_pacer;
     bool usePacer = pacer.valid;
@@ -1936,6 +2005,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
           m_fields->m_fakeHitHazard = false;
 
           // direction the wave was really moving in, then after each step
+          state.pathCount = 0;
           state.turnCount = 0;
           CCPoint turnOrigin = player->m_position;
           auto verticalSign = [](float dy) {
@@ -2045,6 +2115,14 @@ class $modify(MyBGL, GJBaseGameLayer) {
                   state.turns[state.turnCount++] = stepStart - turnOrigin;
                 }
                 waveSign = sign;
+              }
+              if (state.pathCount == static_cast<int>(state.path.size())) {
+                auto &last = state.path.back(); // full: stretch the last piece
+                last = {player->getPosition(), player->m_position,
+                        last.frames + chunk};
+              } else {
+                state.path[state.pathCount++] = {player->getPosition(),
+                                                 player->m_position, chunk};
               }
               remaining -= chunk;
               if (m_fields->m_fakeHitHazard) {
@@ -2181,6 +2259,10 @@ class $modify(MyBGL, GJBaseGameLayer) {
           std::fabs(origPos.y - state.lastPos.y) < 0.01f) {
         fakePos.y = origPos.y;
         fakeRobPos.y = origRob.y;
+        for (int i = 0; i < state.pathCount; ++i) {
+          state.path[i].pos.y = origPos.y;
+          state.path[i].robPos.y = origRob.y;
+        }
       }
       // CCNode level: moves the drawn icon only, never PlayerObject's own
       // setPosition (which updates the hitbox state)
@@ -2312,11 +2394,6 @@ class $modify(MyBGL, GJBaseGameLayer) {
         cameraExtrapolated = true;
         CCPoint camBefore = m_gameState.m_cameraPosition;
 
-        // same smoothed advance as the players, so the camera (and the
-        // ground / background it drags along) moves with the icon instead of
-        // against it
-        float dtFloat = static_cast<float>(advanceSeconds);
-
         // only the camera tweens run ahead; the rest are dropped in place (the
         // game state is restored from the snapshot afterwards), so no new map
         // is built every frame
@@ -2328,17 +2405,49 @@ class $modify(MyBGL, GJBaseGameLayer) {
           return !camera;
         });
 
+        // The camera covers the same time as the players, so it (and the ground
+        // / background it drags along) moves with the icon instead of against
+        // it. It is stepped the way GD does it: one physics step at a time,
+        // each with the icon where it is in that step. One long step would
+        // ease too far, more so the longer the lead (low refresh rates).
+        // GD gives the tweens seconds but the camera 60ths of a second.
+        auto stepCamera = [&](double frames) {
 #ifndef GEODE_IS_IOS
-        // GJGameState::updateTweenActions has no iOS address in the 2.2091
-        // bindings yet; there the camera tweens just are not extrapolated
-        m_gameState.updateTweenActions(dtFloat);
+          // GJGameState::updateTweenActions has no iOS address in the 2.2091
+          // bindings yet; there the camera tweens just are not extrapolated
+          m_gameState.updateTweenActions(static_cast<float>(frames / 60.0));
 #endif
-
-        // GD steps the tweens in seconds but the camera in 60ths of a second,
-        // like the players. In seconds the camera only eased 1/60 of the way:
-        // it stayed behind an icon it follows vertically.
+          this->updateCamera(static_cast<float>(frames));
+        };
+        auto &path = m_fields->p1;
         g_extrapolating = true;
-        this->updateCamera(static_cast<float>(advanceSeconds * 60.0));
+        if (path.pathCount > 0) {
+          CCPoint drawnPos = m_player1->getPosition();
+          CCPoint drawnRob = m_player1->m_position;
+          // a very long lead (below 30 fps) takes two steps or more at once
+          int stride = (path.pathCount + kMaxCameraSteps - 1) / kMaxCameraSteps;
+          double frames = 0.0;
+          for (int i = 0; i < path.pathCount; ++i) {
+            frames += path.path[i].frames;
+            if ((i + 1) % stride != 0 && i + 1 < path.pathCount) {
+              continue;
+            }
+            m_player1->CCNode::setPosition(path.path[i].pos);
+            m_player1->m_position = path.path[i].robPos;
+            stepCamera(frames);
+            if (g_predictionCheck && i == 0 && frames >= 0.2 &&
+                frames <= 0.25) {
+              g_cameraCheck.predicted(path.realSteps + 1, camBefore,
+                                      m_gameState.m_cameraPosition,
+                                      0.25 / frames);
+            }
+            frames = 0.0;
+          }
+          m_player1->CCNode::setPosition(drawnPos);
+          m_player1->m_position = drawnRob;
+        } else {
+          stepCamera(advanceSeconds * 60.0);
+        }
         g_extrapolating = false;
 
         // Sanity check before anything is drawn. A camera that moved much
@@ -2670,6 +2779,7 @@ class $modify(MyPlayLayer, PlayLayer) {
       g_leadCheck.reset();
     }
     g_checkStats.report("attempt ended");
+    g_cameraCheck.report();
     auto myGL = static_cast<MyBGL *>(static_cast<GJBaseGameLayer *>(this));
     if (myGL) {
       myGL->m_fields->p1 = PlayerState();

@@ -17,7 +17,6 @@ public:
   bool playerHasActivated(PlayerObject *player, cocos2d::CCObject *obj);
   bool realPlayerHasActivated(PlayerObject *player, cocos2d::CCObject *obj);
   void deactivateAllRemembered();
-  bool drawing() { return false; }
 
   struct UnsafeInner {
     PlayerObject *m_fakePlayer1 = nullptr;

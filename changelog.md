@@ -1,5 +1,9 @@
 # 2.5.9
 - Camera extrapolation fixed: when the camera follows the icon up or down it now moves ahead together with it. Before, only the icon did, so it ran ahead of the camera and the level stuttered vertically, more so on screens with a lower refresh rate
+- The predicted camera is now stepped the same way the game does it, which keeps it exact at lower refresh rates
+- Spider orbs: the icon is no longer drawn too high right after the teleport
+- Jump pads that reverse direction are now part of the prediction
+- Unused code removed
 - Extrapolation keeps its full lead in every game mode: a prediction that runs into a wall or a hazard is no longer cut short. It cannot know the next click, so fast and mini waves in tight spaces lost most of their lead, and on screens with a lower refresh rate (phones above all) nearly all of it. The icon can be drawn inside a hazard for a moment right before a death, as before 2.5.7
 - Smoother motion at 60 and 120 Hz: uneven frame timing is now recognised as display timing at these rates and smoothed out. On phones and tablets this starts right away, at every refresh rate
 - The drawn wave trail turns where the predicted path turns instead of cutting the corner

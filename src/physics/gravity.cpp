@@ -91,8 +91,8 @@ void propellPlayer(PlayerObject *player, float force, bool, int) {
     player->m_ballSpinning = false;
     player->m_rotationSpeed = 0.;
 
-    if (!player->m_isBall) {
-      player->runBallRotation(velocity);
+    if (player->m_isBall) {
+      player->runBallRotation(1.0);
     } else {
       player->runNormalRotation(0, 1.0);
     }
