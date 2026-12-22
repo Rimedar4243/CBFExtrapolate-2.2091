@@ -519,6 +519,12 @@ struct PlayerState {
   std::array<CCPoint, 8> turns{};
   int turnCount = 0;
 
+  // Platformer levels: where the last two whole physics steps started (see
+  // platformerStep).
+  CCPoint stepStart = {0, 0};
+  CCPoint prevStepStart = {0, 0};
+  int stepStarts = 0;
+
   // icon angular velocity over the last frame's physics steps, degrees per
   // update-delta second (used for visual rotation extrapolation only)
   double angVel = 0.0;
@@ -573,12 +579,14 @@ struct PredictionCheckStats {
   uint64_t recorded = 0;
   uint64_t skippedInput = 0;
   int logged = 0;
+  bool platformer = false;
 
   void report(const char *when) {
     if (realSteps > 0) {
-      log::info("Prediction check ({}): {} physics steps, {} predicted, {} "
+      log::info("Prediction check ({}{}): {} physics steps, {} predicted, {} "
                 "skipped because of a click",
-                when, realSteps, recorded, skippedInput);
+                when, platformer ? ", platformer" : "", realSteps, recorded,
+                skippedInput);
       for (size_t i = 0; i < modes.size(); ++i) {
         const auto &m = modes[i];
         if (m.samples > 0) {
@@ -1301,6 +1309,7 @@ static void checkPrediction(PlayerObject *real, PlayerState &state) {
   }
   auto &s = g_checkStats;
   s.realSteps++;
+  s.platformer = real->m_isPlatformer;
   uint64_t step = state.realSteps;
   if (step == 0) {
     return;
@@ -1458,6 +1467,33 @@ static double rotationLead(PlayerObject *player, PlayerObject *fake,
     lead = std::clamp(lead, toLower, toUpper);
   }
   return std::clamp(lead, -kMaxRotationLead, kMaxRotationLead);
+}
+
+// Platformer levels are drawn without a simulated copy of the player: the
+// icon goes on for the part of a physics step that has not been simulated yet,
+// the way it moved in the last one. Nothing in the level can be touched that
+// way (items, checkpoints, moving platforms). This is how far it moves in one
+// step; false when that is not known, or when the icon jumped to another place.
+static bool platformerStep(PlayerObject *player, const PlayerState &state,
+                           CCPoint &perStep) {
+  if (state.stepStarts < 2 || player->m_isLocked || player->m_isDead) {
+    return false;
+  }
+  CCPoint now = player->getPosition() - state.stepStart;
+  CCPoint before = state.stepStart - state.prevStepStart;
+  constexpr float kJump = 30.f; // further than this in one step: a teleport
+  for (float moved : {now.x, now.y, before.x, before.y}) {
+    if (!std::isfinite(moved) || std::fabs(moved) >= kJump) {
+      return false;
+    }
+  }
+  // only a movement that goes on: one that starts or turns around is not known
+  // to until the next step, one that slows down is not overshot
+  auto steady = [](float a, float b) {
+    return a * b > 0.f ? (std::fabs(a) < std::fabs(b) ? a : b) : 0.f;
+  };
+  perStep = {steady(now.x, before.x), steady(now.y, before.y)};
+  return true;
 }
 
 // The rest of the state GD's movement code carries from one step to the next.
@@ -2190,12 +2226,28 @@ class $modify(MyBGL, GJBaseGameLayer) {
     }
   }
 
+  bool inPlatformer() {
+    return (m_player1 && m_player1->m_isPlatformer) ||
+           (m_player2 && m_player2->m_isPlatformer);
+  }
+
   // Both only take notes for the draw (see ObjectMotion): GD's own function
   // runs with exactly the arguments it was called with.
   void processMoveActionsStep(float dt, bool visibleFrame) {
     if (!g_softToggle && m_player1) {
       m_fields->m_objectMotion.beginStep(m_player1->getPosition(),
                                          m_gameState.m_cameraPosition);
+      if (inPlatformer()) {
+        auto noteStart = [](PlayerObject *player, PlayerState &state) {
+          if (player) {
+            state.prevStepStart = state.stepStart;
+            state.stepStart = player->getPosition();
+            state.stepStarts = std::min(state.stepStarts + 1, 2);
+          }
+        };
+        noteStart(m_player1, m_fields->p1);
+        noteStart(m_player2, m_fields->p2);
+      }
     }
     GJBaseGameLayer::processMoveActionsStep(dt, visibleFrame);
     if (!g_softToggle && m_player1 && m_effectManager) {
@@ -2237,9 +2289,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
   void update(float dt) override {
     m_fields->m_frameDt = dt;
     auto playLayer = geode::cast::typeinfo_cast<PlayLayer *>(this);
-    bool isPlatformer = (m_player1 && m_player1->m_isPlatformer) ||
-                        (m_player2 && m_player2->m_isPlatformer);
-    if (g_softToggle || !playLayer || isPlatformer) {
+    if (g_softToggle || !playLayer) {
       m_fields->m_pacer.invalidate();
       GJBaseGameLayer::update(dt);
       return;
@@ -2313,18 +2363,13 @@ class $modify(MyBGL, GJBaseGameLayer) {
     };
     hideFakePlayers();
 
-    bool isPlatformer = (m_player1 && m_player1->m_isPlatformer) ||
-                        (m_player2 && m_player2->m_isPlatformer);
+    // drawn ahead in a simpler way, see platformerStep()
+    bool platformer = inPlatformer();
 
     bool paused = playLayer->getChildByType<PauseLayer>(0) != nullptr ||
                   CCDirector::sharedDirector()
                           ->getRunningScene()
                           ->getChildByType<PauseLayer>(0) != nullptr;
-
-    if (g_softToggle || paused || isPlatformer) {
-      GJBaseGameLayer::visit();
-      return;
-    }
 
     // While a mirror portal turns the level, GD keeps the icon and the
     // objects at their place on the way to the mirrored level, and the
@@ -2333,6 +2378,11 @@ class $modify(MyBGL, GJBaseGameLayer) {
                          m_gameState.m_tweenActions.end() ||
                      isMirrorTurning(m_gameState.m_levelFlipProgress);
     ObjectMotion::MirrorView realMirror = mirrorView();
+
+    if (g_softToggle || paused || (platformer && mirroring)) {
+      GJBaseGameLayer::visit();
+      return;
+    }
 
     // (the snapshot includes the camera tweens; restoreSimulationState below
     // puts them back whenever anything here could have changed them)
@@ -2410,7 +2460,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
     bool hasP1 = m_player1 != nullptr;
     bool hasP2 = m_player2 != nullptr;
 
-    if (m_objectLayer) {
+    if (m_objectLayer && !platformer) {
       if (hasP1) {
         if (!m_fields->m_fakePlayer1 ||
             m_fields->m_fakePlayer1->getParent() != this) {
@@ -2542,6 +2592,15 @@ class $modify(MyBGL, GJBaseGameLayer) {
       }
       double quantum = stepQuantum();
       double advance;
+      if (platformer) {
+        // Only the part of a step the clock is ahead of the physics: enough
+        // for even movement, and never further than the next step.
+        advance = usePacer ? pacer.phase : static_cast<double>(m_extraDelta);
+        advance = std::isfinite(advance) ? std::clamp(advance, 0.0, quantum)
+                                         : 0.0;
+        advanceCache = advance;
+        return advance;
+      }
       if (usePacer) {
         advance = pacer.phase + std::max(pacer.dtSmooth, 0.5 * quantum);
       } else {
@@ -2861,8 +2920,11 @@ class $modify(MyBGL, GJBaseGameLayer) {
     // Shared by P1 and P2; only the click filter differs.
     auto extrapolateRealPlayer = [&](bool isP2) {
       PlayerObject *real = isP2 ? m_player2 : m_player1;
+      // (no fake player in platformer levels: nothing below writes to it then)
       PlayerObject *fake =
-          isP2 ? m_fields->m_fakePlayer2 : m_fields->m_fakePlayer1;
+          platformer
+              ? real
+              : (isP2 ? m_fields->m_fakePlayer2 : m_fields->m_fakePlayer1);
       auto &state = isP2 ? m_fields->p2 : m_fields->p1;
       if (state.lastTime == 0 || dead) {
         return;
@@ -2880,51 +2942,10 @@ class $modify(MyBGL, GJBaseGameLayer) {
         return;
       }
 
-      std::vector<PlayerButtonCommand> pendingClicks;
-      bool isTwoPlayer = m_levelSettings && m_levelSettings->m_twoPlayerMode;
-      auto isTarget = [&](const PlayerButtonCommand &cmd) {
-        return isP2 ? (cmd.m_isPlayer2 || !isTwoPlayer)
-                    : (!cmd.m_isPlayer2 || !isTwoPlayer);
-      };
-      if (cbfActive()) {
-        // Click Between Frames (it exists on all five platforms): every click
-        // at its own timestamp, brought onto the mod's clock first
-        if (!collectEarlyClicks(pendingClicks, tCurrentClamped, state.lastTime,
-                                dtSeconds, renderStepSeconds(timeScale), isP2,
-                                isTwoPlayer)) {
-          double offset = inputClockOffset();
-          for (auto cmd : m_queuedButtons) {
-            if (!isTarget(cmd)) {
-              continue;
-            }
-            cmd.m_timestamp = clickTimeOnOurClock(
-                cmd.m_timestamp, state.lastTime, tCurrentClamped, offset);
-            if (cmd.m_timestamp >= state.lastTime &&
-                cmd.m_timestamp <= tCurrentClamped) {
-              pendingClicks.push_back(cmd);
-            }
-          }
-        }
-      } else {
-        collectQueuedClicks(pendingClicks, state.lastTime, tCurrentClamped,
-                            timeScale, isTarget);
-      }
-
-      syncFakePlayer(fake, real);
-      // A speed portal touched in the last physics step: GD changes the speed
-      // at the start of the next one, so the prediction starts with it.
-      if (m_gameState.m_timeModRelated != 0.f) {
-        phys::applySpeed(fake, m_gameState.m_timeModRelated);
-      }
-      if (mirroring) {
-        // the prediction starts from the player's place in the level
-        double back = real->m_position.x - real->getPositionX();
-        fake->setPosition(real->m_position);
-        if (std::fabs(real->m_positionX - real->getPositionX()) < 0.01) {
-          fake->m_positionX = real->m_positionX + back;
-          fake->m_unmodifiedPositionX =
-              real->m_unmodifiedPositionX + static_cast<float>(back);
-        }
+      CCPoint perStep = {0, 0};
+      if (platformer && (renderAdvanceSeconds() <= 1e-7 ||
+                         !platformerStep(real, state, perStep))) {
+        return;
       }
 
       CCPoint &origPos = isP2 ? origP2 : origP1;
@@ -2933,10 +2954,84 @@ class $modify(MyBGL, GJBaseGameLayer) {
       origRob = real->m_position;
       (isP2 ? simulatedP2 : simulatedP1) = true;
 
-      extrapolatePlayer(fake, state, pendingClicks, tCurrentClamped, timeScale);
+      auto predictPlatformer = [&]() {
+        double advance = renderAdvanceSeconds();
+        CCPoint shift = perStep * static_cast<float>(advance / stepQuantum());
+        state.path[0] = {origPos + shift, origRob + shift, advance * 60.0, 0};
+        state.pathCount = 1;
+        state.turnCount = 0;
+        state.hitAhead = false;
+        if (g_predictionCheck && stepQuantum() * kPhysicsTps > 0.999) {
+          uint64_t step = state.realSteps + 1;
+          auto &slot = state.predicted[step % state.predicted.size()];
+          if (slot.step != step || slot.epoch != state.inputEpoch) {
+            g_checkStats.recorded++;
+          }
+          slot = {step, state.inputEpoch, 1, isHoldingJump(real),
+                  origPos + perStep};
+        }
+      };
 
-      auto fakePos = fake->getPosition();
-      auto fakeRobPos = fake->m_position;
+      auto predictWithFake = [&]() {
+        std::vector<PlayerButtonCommand> pendingClicks;
+        bool isTwoPlayer = m_levelSettings && m_levelSettings->m_twoPlayerMode;
+        auto isTarget = [&](const PlayerButtonCommand &cmd) {
+          return isP2 ? (cmd.m_isPlayer2 || !isTwoPlayer)
+                      : (!cmd.m_isPlayer2 || !isTwoPlayer);
+        };
+        if (cbfActive()) {
+          // Click Between Frames (it exists on all five platforms): every click
+          // at its own timestamp, brought onto the mod's clock first
+          if (!collectEarlyClicks(pendingClicks, tCurrentClamped, state.lastTime,
+                                  dtSeconds, renderStepSeconds(timeScale), isP2,
+                                  isTwoPlayer)) {
+            double offset = inputClockOffset();
+            for (auto cmd : m_queuedButtons) {
+              if (!isTarget(cmd)) {
+                continue;
+              }
+              cmd.m_timestamp = clickTimeOnOurClock(
+                  cmd.m_timestamp, state.lastTime, tCurrentClamped, offset);
+              if (cmd.m_timestamp >= state.lastTime &&
+                  cmd.m_timestamp <= tCurrentClamped) {
+                pendingClicks.push_back(cmd);
+              }
+            }
+          }
+        } else {
+          collectQueuedClicks(pendingClicks, state.lastTime, tCurrentClamped,
+                              timeScale, isTarget);
+        }
+
+        syncFakePlayer(fake, real);
+        // A speed portal touched in the last physics step: GD changes the speed
+        // at the start of the next one, so the prediction starts with it.
+        if (m_gameState.m_timeModRelated != 0.f) {
+          phys::applySpeed(fake, m_gameState.m_timeModRelated);
+        }
+        if (mirroring) {
+          // the prediction starts from the player's place in the level
+          double back = real->m_position.x - real->getPositionX();
+          fake->setPosition(real->m_position);
+          if (std::fabs(real->m_positionX - real->getPositionX()) < 0.01) {
+            fake->m_positionX = real->m_positionX + back;
+            fake->m_unmodifiedPositionX =
+                real->m_unmodifiedPositionX + static_cast<float>(back);
+          }
+        }
+
+        extrapolatePlayer(fake, state, pendingClicks, tCurrentClamped,
+                          timeScale);
+      };
+
+      if (platformer) {
+        predictPlatformer();
+      } else {
+        predictWithFake();
+      }
+
+      CCPoint fakePos = platformer ? state.path[0].pos : fake->getPosition();
+      CCPoint fakeRobPos = platformer ? state.path[0].robPos : fake->m_position;
       // A wave sliding along a surface (D block) keeps its drawn height.
       // Only while it really slides: its height did not change over the last
       // physics steps. Some levels make a D block follow the wave all the
@@ -3023,10 +3118,11 @@ class $modify(MyBGL, GJBaseGameLayer) {
       }
     };
 
-    if (hasP1 && m_fields->m_fakePlayer1) {
+    if (hasP1 && (platformer || m_fields->m_fakePlayer1)) {
       extrapolateRealPlayer(false);
     }
-    if (hasP2 && m_fields->m_fakePlayer2 && m_gameState.m_isDualMode) {
+    if (hasP2 && (platformer || m_fields->m_fakePlayer2) &&
+        m_gameState.m_isDualMode) {
       extrapolateRealPlayer(true);
     }
 
@@ -3278,7 +3374,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
       }
       objectMotion.shift(aheadP1,
                          m_gameState.m_cameraPosition - camState.cameraPosition,
-                         renderAdvanceSeconds() * kPhysicsTps,
+                         renderAdvanceSeconds() / stepQuantum(),
                          1.0 - 2.0 * drawnMirror.turn);
       if (g_predictionCheck) {
         objectTime = getCurrentTimestamp() - begin;
@@ -3482,7 +3578,7 @@ class $modify(MyPlayer, PlayerObject) {
   }
 
   void update(float dt) override {
-    if (g_softToggle || m_isPlatformer) {
+    if (g_softToggle) {
       PlayerObject::update(dt);
       return;
     }
