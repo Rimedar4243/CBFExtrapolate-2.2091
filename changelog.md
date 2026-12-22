@@ -1,5 +1,6 @@
 # 2.5.9
 - Icon trail fixed: once the trail lets go of the icon (after landing or a mode change), what is left of it fades out in place again instead of moving with the drawn icon
+- Hazard stop corrected: when the prediction stops at a hazard the player then gets past alive, hazards are ignored for a moment, so the extrapolation no longer shrinks there
 
 # 2.5.8
 - D block extrapolation updated: a wave touching a D block is now extrapolated vertically too, and its drawn height is held only while it really slides along a surface
