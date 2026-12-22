@@ -40,7 +40,8 @@ void redirectPlayerForce(PlayerObject *player, float rotation, float modifier,
     velocity = velocity * (maximum / length);
   } else if (minimum > 0.f && length < minimum) {
     if (length == 0.f) {
-      velocity = {std::cos(angle) * minimum, std::sin(angle) * minimum};
+      velocity = cocos2d::CCPoint(std::cos(angle) * minimum,
+                                  std::sin(angle) * minimum);
     } else {
       velocity = velocity * (minimum / length);
     }
