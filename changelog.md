@@ -1,5 +1,6 @@
 # 2.5.9
 - Extrapolation keeps its full lead in every game mode: a prediction that runs into a wall or a hazard is no longer cut short. It cannot know the next click, so fast and mini waves in tight spaces lost most of their lead, and on screens with a lower refresh rate (phones above all) nearly all of it. The icon can be drawn inside a hazard for a moment right before a death, as before 2.5.7
+- Smoother motion at 60 and 120 Hz: uneven frame timing is now recognised as display timing at these rates and smoothed out. On phones and tablets this starts right away, at every refresh rate
 - The drawn wave trail turns where the predicted path turns instead of cutting the corner
 - Icon trail fixed: once the trail lets go of the icon (after landing or a mode change), what is left of it fades out in place again instead of moving with the drawn icon
 

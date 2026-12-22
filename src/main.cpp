@@ -131,6 +131,17 @@ struct FramePacer {
   static constexpr int kTimeScaleWarmup = 8;     // samples before use
   static constexpr double kMaxIntervals = 64.0;
   static constexpr double kMaxFrameSeconds = 0.25;
+  // A missed refresh needs this much of a second interval: phone timestamps
+  // are noisy enough to reach one half.
+  static constexpr double kMissedRefresh = 1.6;
+  static constexpr double kCommonRateRel = 0.01; // 60 or 120 Hz within this
+#ifdef GEODE_IS_MOBILE
+  // Phones and tablets always present on a refresh of the display, so their
+  // uneven deltas are timestamp noise, whatever it looks like.
+  static constexpr bool kAlwaysOnRefresh = true;
+#else
+  static constexpr bool kAlwaysOnRefresh = false;
+#endif
 
   bool valid = false;     // phase / dtSmooth usable by the renderer
   double dtSmooth = 0.0;  // display interval, update-delta units
@@ -140,7 +151,8 @@ struct FramePacer {
   double prevExtra = 0.0; // m_extraDelta after the previous update
   int warm = 0;           // deltas averaged into dtSmooth so far
   bool grid = false;      // fixed refresh detected
-  bool regular = false;   // deltas are timestamp noise around an interval
+  // deltas are timestamp noise around an interval
+  bool regular = kAlwaysOnRefresh;
   int offGrid = 0;        // consecutive frames off the interval grid
   double offGridSum = 0.0;
   int reseeds = 0;        // GRID re-locks, decays once per window
@@ -182,7 +194,7 @@ struct FramePacer {
     dtSmooth = 0.0;
     warm = 0;
     grid = false;
-    regular = false;
+    regular = kAlwaysOnRefresh;
     reseeds = 0;
     lastWindow = 0.0;
     devMean = 0.0;
@@ -280,13 +292,31 @@ private:
     varSum = 0.0;
   }
 
+  // The window ran steadily at 60 or 120 frames per real second: vsync or a
+  // frame cap. Noise there can be correlated from frame to frame, which the
+  // test below would take for real variation.
+  bool atCommonRate() const {
+    if (!timeScaleReady() || winFrames < kWindow) {
+      return false;
+    }
+    double first = halfSum / std::max(halfIntervals, 1.0) / timeScale;
+    double second = (winSum - halfSum) /
+                    std::max(winIntervals - halfIntervals, 1.0) / timeScale;
+    auto runsAt = [&](double rate) {
+      return std::abs(first * rate - 1.0) < kCommonRateRel &&
+             std::abs(second * rate - 1.0) < kCommonRateRel;
+    };
+    return runsAt(60.0) || runsAt(120.0);
+  }
+
   // Timestamp noise: consecutive deviations are anti-correlated. Real
   // variation (uncapped, no vsync) is not, and must not be smoothed.
   void judgeRegularity() {
     double quiet = winFrames * std::pow(kQuietDeviation * dtSmooth, 2.0);
     double corr = corrSum / std::max(varSum, 1e-30);
     double threshold = regular ? kNoiseCorr : kNoiseCorr - kNoiseHysteresis;
-    regular = varSum < quiet || corr <= threshold;
+    regular = kAlwaysOnRefresh || varSum < quiet || corr <= threshold ||
+              atCommonRate();
   }
 
   void track(double dt, double extra, double quantum, double simulated,
@@ -320,7 +350,8 @@ private:
     // (two timestamps of noise), so it needs a clear margin.
     double n;
     if (grid) {
-      n = std::max(1.0, std::round((dt + errPrev) / dtSmooth));
+      double span = (dt + errPrev) / dtSmooth;
+      n = span < kMissedRefresh ? 1.0 : std::max(1.0, std::round(span));
     } else {
       n = rawIntervals;
     }
