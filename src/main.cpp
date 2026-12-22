@@ -547,6 +547,7 @@ struct PlayerState {
     CCPoint pos = {0, 0};
   };
   uint64_t realSteps = 0;
+  double simulated = 0.0; // seconds of physics so far
   uint32_t inputEpoch = 0;
   std::array<PredictedStep, 64> predicted{};
 };
@@ -886,6 +887,74 @@ struct ObjectCheck {
   }
 };
 static ObjectCheck g_objectCheck;
+
+// Prediction check, timing part: does the drawn clock (simulated time plus
+// the lead) run evenly against real time from frame to frame? The averages of
+// the other checks cannot show that. "Plain" is what the drawn clock would
+// have done without the frame pacer. Reads only.
+struct TimingCheck {
+  struct Clock {
+    bool started = false;
+    double mean = 0;   // slow average of drawn clock minus real time
+    double square = 0; // sum of squared deviations from it
+    double worst = 0;
+
+    void add(double offset) {
+      if (!started) {
+        started = true;
+        mean = offset;
+      }
+      double off = offset - mean;
+      mean += 0.01 * off;
+      square += off * off;
+      worst = std::max(worst, std::fabs(off));
+    }
+  };
+
+  uint64_t frames = 0, smoothed = 0, slow = 0, stalled = 0;
+  double lastReal = 0, total = 0, longest = 0;
+  double lastDrawn = 0;
+  Clock drawn, plain;
+
+  void add(double real, double simulated, double lead, double plainLead,
+           bool regular) {
+    double clock = simulated + lead;
+    if (lastReal > 0.0) {
+      double dt = real - lastReal;
+      frames++;
+      total += dt;
+      longest = std::max(longest, dt);
+      if (dt > 1.0 / 300.0) {
+        slow++;
+      }
+      if (clock <= lastDrawn) {
+        stalled++;
+      }
+      if (regular) {
+        smoothed++;
+      }
+      drawn.add(clock - real);
+      plain.add(simulated + plainLead - real);
+    }
+    lastReal = real;
+    lastDrawn = clock;
+  }
+
+  void report() {
+    if (frames > 200) {
+      log::info("Timing check: {} frames, {:.2f} ms on average, longest "
+                "{:.1f} ms, {} over 3.3 ms, {} stood still, pacer smoothing "
+                "{}% | drawn clock off by {:.0f} us (worst {:.0f}), plain "
+                "{:.0f} us (worst {:.0f})",
+                frames, 1000.0 * total / frames, 1000.0 * longest, slow,
+                stalled, 100 * smoothed / frames,
+                1e6 * std::sqrt(drawn.square / frames), 1e6 * drawn.worst,
+                1e6 * std::sqrt(plain.square / frames), 1e6 * plain.worst);
+    }
+    *this = TimingCheck();
+  }
+};
+static TimingCheck g_timingCheck;
 
 // A motion streak (the icon trail, the ship / UFO / swing fire) is drawn
 // from vertices built in its scheduled update, which ends at the player's
@@ -1615,6 +1684,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
       g_checkStats.report("level closed");
       g_cameraCheck.report();
       g_objectCheck.report();
+      g_timingCheck.report();
       cleanUpFakePlayer(m_fakePlayer1);
       cleanUpFakePlayer(m_fakePlayer2);
     }
@@ -2678,6 +2748,11 @@ class $modify(MyBGL, GJBaseGameLayer) {
       g_leadCheck.addFrame(origP1, m_player1->getPosition(), realCam, drawnCam,
                            renderAdvanceSeconds(), m_fields->m_frameDt,
                            m_fields->p1.hitAhead, cameraExtrapolated);
+      double plainLead =
+          m_extraDelta + std::max(m_fields->m_frameDt, 0.5 * stepQuantum());
+      g_timingCheck.add(getCurrentTimestamp(), m_fields->p1.simulated,
+                        renderAdvanceSeconds(), plainLead,
+                        usePacer && pacer.regular);
     }
 
     // objects moved by triggers go ahead together with the camera
@@ -2927,6 +3002,7 @@ class $modify(MyPlayer, PlayerObject) {
 
     if (state) {
       state->realSteps++;
+      state->simulated += dt / 60.0;
       state->lastTime = getCurrentTimestamp();
       state->lastVel = CCPoint(static_cast<float>(this->getCurrentXVelocity()),
                                static_cast<float>(this->m_yVelocity));
@@ -2990,6 +3066,7 @@ class $modify(MyPlayLayer, PlayLayer) {
     g_checkStats.report("attempt ended");
     g_cameraCheck.report();
     g_objectCheck.report();
+    g_timingCheck.report();
     auto myGL = static_cast<MyBGL *>(static_cast<GJBaseGameLayer *>(this));
     if (myGL) {
       myGL->m_fields->p1 = PlayerState();
