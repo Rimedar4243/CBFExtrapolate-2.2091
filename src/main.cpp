@@ -11,6 +11,10 @@
 #include <Geode/binding/GameManager.hpp>
 #include <Geode/binding/LevelSettingsObject.hpp>
 #include <Geode/binding/PauseLayer.hpp>
+#ifdef GEODE_IS_WINDOWS
+#include <Geode/modify/CCEGLView.hpp>
+#include <Geode/modify/CCScheduler.hpp>
+#endif
 #include <Geode/modify/EnhancedGameObject.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/GJGroundLayer.hpp>
@@ -1294,15 +1298,55 @@ struct CostCheck {
   double update = 0, visibility = 0;
   double total = 0; // all intervals between two draws, without breaks
 
+  // Windows only: the parts of a frame outside the level, since the last draw.
+  // Waiting for the graphics card, from there to the next frame (a frame limit
+  // sleeps there) and the whole update of the next frame.
+  double swap = 0, between = 0, scheduler = 0, swapEnd = 0;
+  int stallsLogged = 0;
+
+  void logStall(double interval, const Cost &cost, float x, double played) {
+    if (interval < 0.005 || stallsLogged >= 40) {
+      return;
+    }
+    stallsLogged++;
+    double known = last.own + last.draw + swap + between + scheduler;
+    log::info("Stall check: {:.1f} ms at x={:.0f}, {:.2f} s after the start | "
+              "graphics card {:.2f} + between frames {:.2f} + update {:.2f} "
+              "(GD's level {:.2f}) + mod {:.2f} + level drawing {:.2f} + other "
+              "drawing {:.2f} | timer step {:.2f} ms",
+              1e3 * interval, x, played, 1e3 * swap, 1e3 * between,
+              1e3 * scheduler, 1e3 * cost.update, 1e3 * last.own,
+              1e3 * last.draw, 1e3 * (interval - known), timerStep());
+  }
+
+  // How exactly Windows wakes a sleeping program right now, in ms (asks only)
+  static double timerStep() {
+#ifdef GEODE_IS_WINDOWS
+    using Query = long(__stdcall *)(unsigned long *, unsigned long *,
+                                    unsigned long *);
+    static auto query = reinterpret_cast<Query>(GetProcAddress(
+        GetModuleHandleA("ntdll.dll"), "NtQueryTimerResolution"));
+    unsigned long coarsest = 0, finest = 0, current = 0;
+    if (query && query(&coarsest, &finest, &current) == 0) {
+      return current / 10000.0;
+    }
+#endif
+    return 0.0;
+  }
+
   uint64_t frames = 0, slow = 0;
   Cost sum, slowSum, last;
   double lastStart = 0, slowTotal = 0, longestOwn = 0, longestDraw = 0;
 
-  void add(double start, Cost cost) {
+  void add(double start, Cost cost, float x, double played) {
     cost.update = update;
     cost.visibility = visibility;
     update = visibility = 0;
     double interval = start - lastStart;
+    if (lastStart > 0.0 && interval < 0.25) {
+      logStall(interval, cost, x, played);
+    }
+    swap = between = scheduler = 0;
     if (lastStart > 0.0 && interval < 0.25) {
       total += interval;
     }
@@ -1358,6 +1402,46 @@ struct CostCheck {
   }
 };
 static CostCheck g_costCheck;
+
+#ifdef GEODE_IS_WINDOWS
+// Only for the stall check above: not hooked at all without its file. Both
+// just look at the clock around the original function.
+class $modify(StallCheckScheduler, CCScheduler) {
+  static void onModify(auto &self) {
+    for (auto *hook : self.getAllHooks()) {
+      hook->setAutoEnable(hasPredictionCheckFile());
+      hook->setPriority(Priority::First);
+    }
+  }
+
+  void update(float dt) override {
+    double begin = getCurrentTimestamp();
+    if (g_costCheck.swapEnd > 0.0) {
+      g_costCheck.between += begin - g_costCheck.swapEnd;
+      g_costCheck.swapEnd = 0.0;
+    }
+    CCScheduler::update(dt);
+    g_costCheck.scheduler += getCurrentTimestamp() - begin;
+  }
+};
+
+class $modify(StallCheckView, CCEGLView) {
+  static void onModify(auto &self) {
+    for (auto *hook : self.getAllHooks()) {
+      hook->setAutoEnable(hasPredictionCheckFile());
+      hook->setPriority(Priority::Last);
+    }
+  }
+
+  void swapBuffers() override {
+    double begin = getCurrentTimestamp();
+    CCEGLView::swapBuffers();
+    double end = getCurrentTimestamp();
+    g_costCheck.swap += end - begin;
+    g_costCheck.swapEnd = end;
+  }
+};
+#endif
 
 // A motion streak (the icon trail, the ship / UFO / swing fire) is drawn
 // from vertices built in its scheduled update, which ends at the player's
@@ -2934,6 +3018,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
             int origDartSlide = player->m_stateDartSlide;
             int origHitHead = player->m_stateHitHead;
             int origFlipGravity = player->m_stateFlipGravity;
+            bool cameFromSlope = player->m_isOnSlope || player->m_wasOnSlope;
 
             player->update(delta);
 
@@ -2950,7 +3035,9 @@ class $modify(MyBGL, GJBaseGameLayer) {
             this->checkCollisions(player, delta, true);
             phys::checkSpawnObjects(this, player);
             m_fields->m_teleportYOffset += phys::teleported.y;
-            if (!player->m_isOnSlope && player->m_stateDartSlide <= 0) {
+            // (at the end of a slope GD really sets the icon on the block)
+            if (!player->m_isOnSlope && !cameFromSlope &&
+                player->m_stateDartSlide <= 0) {
               float yAfter = player->getPositionY();
               float pushOutY = yAfter - yBefore - m_fields->m_teleportYOffset;
 
@@ -3698,7 +3785,8 @@ class $modify(MyBGL, GJBaseGameLayer) {
     m_fields->p2.steps = 0;
     if (g_predictionCheck) {
       cost.own = getCurrentTimestamp() - costStart - cost.draw;
-      g_costCheck.add(costStart, cost);
+      g_costCheck.add(costStart, cost, hasP1 ? origP1.x : 0.f,
+                      m_fields->p1.simulated);
     }
   }
 };
