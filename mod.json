@@ -44,11 +44,11 @@
 		},
 		"wine-cbf-workaround": {
 			"name": "Wine CBF Workaround",
-			"description": "Read the input CBF's Linux helper captures (its Wine workaround path) so early clicks show in the frame being drawn. Requires Click Between Frames v1.5.0.",
+			"description": "Read the input CBF's Linux helper captures (its Wine workaround path) so early clicks show in the frame being drawn. Requires Linux (Wine or Proton) and Click Between Frames v1.5.1 or v1.5.2.",
 			"type": "bool",
 			"default": true,
-			"enable-if": "saved:cbf-1-5-0",
-			"enable-if-description": "Requires Click Between Frames v1.5.0"
+			"enable-if": "saved:cbf-ring-supported",
+			"enable-if-description": "Requires Linux (Wine or Proton) and Click Between Frames v1.5.1 or v1.5.2"
 		}
 	}
 }

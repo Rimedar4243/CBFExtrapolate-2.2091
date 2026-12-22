@@ -6,8 +6,8 @@
 
 namespace phys {
 cocos2d::CCArray *getGroup(GJBaseGameLayer *pl, int groupID);
-float redirectPlayerForce(PlayerObject *player, float force, float forceMod,
-                          float forceMin, float forceMax);
+void redirectPlayerForce(PlayerObject *player, float rotation, float modifier,
+                         float minimum, float maximum);
 
 // this function is a nightmare
 void teleportPlayer(GJBaseGameLayer *pl, TeleportPortalObject *object,

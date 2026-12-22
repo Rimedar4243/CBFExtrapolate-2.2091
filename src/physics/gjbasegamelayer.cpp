@@ -2,6 +2,8 @@
 #include "gjbasegamelayer.hpp"
 
 #include <Geode/Geode.hpp>
+#include <cmath>
+#include <utility>
 
 namespace phys {
 // Read-only group lookup. Everything in phys:: runs for the fake (visual)
@@ -18,46 +20,42 @@ cocos2d::CCArray *getGroup(GJBaseGameLayer *pl, int groupID) {
   return pl->m_groups.at(groupID);
 }
 
-float redirectPlayerForce(PlayerObject *player, float force,
-                          float /* forceMod */, float /* forceMin */,
-                          float /* forceMax */) {
-  // float forceSmaller = force * 0.01745329;
-  cocos2d::CCPoint velocityCoords = cocos2d::CCPoint{
-      (float)player->m_platformerXVelocity, (float)player->m_yVelocity};
+// GD's PlayerObject::redirectPlayerForce: turns the velocity into the given
+// direction, then applies the modifier and the speed limits.
+void redirectPlayerForce(PlayerObject *player, float rotation, float modifier,
+                         float minimum, float maximum) {
+  float angle = rotation * 0.017453292f;
+  float x = static_cast<float>(player->m_platformerXVelocity);
+  float y = static_cast<float>(player->m_yVelocity);
 
-  cocos2d::CCPoint p;
+  float turn = angle - std::atan2(y, x);
+  float c = std::cos(turn);
+  float s = std::sin(turn);
+  cocos2d::CCPoint velocity = {(x * c - y * s) * modifier,
+                               (y * c + x * s) * modifier};
 
-  float idk = force * 0.017453292 - atan2f(velocityCoords.y, velocityCoords.x);
-  if (idk != 0.0) {
-    float v11 = sin(idk);
-    float v12 = cos(idk);
-
-    p = cocos2d::CCPoint{
-        (float)(velocityCoords.x * v11) - (float)(velocityCoords.y * v12),
-        (float)(velocityCoords.x * v12) + (float)(velocityCoords.y * v11)};
+  float length =
+      std::sqrt(velocity.x * velocity.x + velocity.y * velocity.y);
+  if (maximum > 0.f && length > maximum) {
+    velocity = velocity * (maximum / length);
+  } else if (minimum > 0.f && length < minimum) {
+    if (length == 0.f) {
+      velocity = {std::cos(angle) * minimum, std::sin(angle) * minimum};
+    } else {
+      velocity = velocity * (minimum / length);
+    }
   }
-
-  velocityCoords = p;
-
-  // float length = velocityCoords.getLength();
-  // if (forceMax > 0.0 && length > forceMax) {
-
-  // }
 
   if (player->m_isSideways) {
-    float x = velocityCoords.x;
-    velocityCoords.x = velocityCoords.y;
-    velocityCoords.y = x;
+    std::swap(velocity.x, velocity.y);
   }
 
-  player->m_yVelocity = velocityCoords.y;
+  player->m_yVelocity = velocity.y;
   player->m_isAccelerating = true;
   if (player->m_isPlatformer) {
-    player->m_platformerXVelocity = velocityCoords.x;
+    player->m_platformerXVelocity = velocity.x;
     player->m_affectedByForces = true;
   }
-
-  return player->m_yVelocity;
 }
 
 // this function is a nightmare
@@ -140,17 +138,17 @@ void teleportPlayer(GJBaseGameLayer *pl, TeleportPortalObject *object,
   float forceRelated;
   if (destination) {
     float gravityForceMod = 90.0;
-    int objectID = object->m_objectID;
+    int objectID = destination->m_objectID;
     if (objectID == 0x26 || objectID == 0x2eb || objectID == 0x2ed ||
         objectID == 0x810 || objectID == 0xb56) {
       gravityForceMod = 180.0;
     }
 
-    float flipMod = (float)(object->isFlipX() ? 0xb4 : 1);
+    float flipMod = destination->isFlipX() ? 180.0f : 0.0f;
     forceRelated = flipMod + (gravityForceMod - destination->getRotationX());
 
   } else {
-    float flipMod = (float)(object->isFlipX() ? 0xb4 : 1);
+    float flipMod = object->isFlipX() ? 180.0f : 0.0f;
     forceRelated = flipMod - object->getRotationX();
   }
 

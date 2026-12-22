@@ -1,6 +1,7 @@
 #include "early-input.hpp"
 
 #include "timestamp.hpp"
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -16,18 +17,28 @@ bool g_cbfSoftToggle = false;
 
 static bool g_wineCbfWorkaround = true;
 
-// current version of supported CBF : v1.5.0
-static bool cbfVersionSupported() {
+// The input ring is only there under Wine on Linux, with a CBF version whose
+// ring layout is known (1.5.1 and 1.5.2 are the same).
+static bool cbfRingSupported() {
 #ifdef GEODE_IS_WINDOWS
-  auto cbf = Loader::get()->getLoadedMod("syzzi.click_between_frames");
-  return cbf && cbf->getVersion() == geode::VersionInfo(1, 5, 0);
+  // neither can change while the game runs
+  static bool const supported = [] {
+    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    if (!ntdll || !GetProcAddress(ntdll, "wine_get_host_version")) {
+      return false;
+    }
+    auto cbf = Loader::get()->getLoadedMod("syzzi.click_between_frames");
+    return cbf && cbf->getVersion() >= geode::VersionInfo(1, 5, 1) &&
+           cbf->getVersion() <= geode::VersionInfo(1, 5, 2);
+  }();
+  return supported;
 #else
   return false;
 #endif
 }
 
 static void updateCbfSettingAvailability() {
-  Mod::get()->setSavedValue<bool>("cbf-1-5-0", cbfVersionSupported());
+  Mod::get()->setSavedValue<bool>("cbf-ring-supported", cbfRingSupported());
 }
 
 static bool g_cbfListenerInstalled = false;
@@ -59,7 +70,6 @@ void earlyInputSetup() {
       "wine-cbf-workaround", [](bool value) { g_wineCbfWorkaround = value; });
 
   hookCbfSoftToggle();
-  updateCbfSettingAvailability();
 }
 
 // Geode 6 changed ModStateEvent into a GlobalEvent whose callback takes no
@@ -151,9 +161,13 @@ struct CbfInputRing {
     }
     lastOpenAttempt = now;
 
-    std::string path =
-        "Z:\\dev\\shm\\cbf-" + std::to_string(GetCurrentProcessId());
-    file = CreateFileA(path.c_str(), GENERIC_READ,
+    // CBF 1.5.1 and later always use this name, so a file left by an earlier
+    // run may be there: only read it when CBF is really filling it.
+    auto cbf = Loader::get()->getLoadedMod("syzzi.click_between_frames");
+    if (!cbf || !cbf->getSettingValue<bool>("wine-workaround")) {
+      return false;
+    }
+    file = CreateFileA("Z:\\dev\\shm\\cbf-input", GENERIC_READ,
                        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
@@ -209,69 +223,39 @@ static bool enableRightClick = false;
 
 // only activate when cbf wine workaround is active
 static bool cbfRingActive() {
-  if (!g_wineCbfWorkaround || g_cbfSoftToggle || !cbfVersionSupported()) {
+  if (!g_wineCbfWorkaround || g_cbfSoftToggle || !cbfRingSupported()) {
     return false;
   }
   return g_cbfRing.open();
 }
 
-// ported from CBF's updateKeybinds()
+// ported from CBF's updateKeybinds(): the key bindings of the game itself
 void refreshCbfInputBinds() {
-  std::array<std::unordered_set<size_t>, 6> binds;
-  std::vector<geode::Keybind> v;
-  Mod *customKeybinds = Loader::get()->getLoadedMod("geode.custom-keybinds");
-  if (!customKeybinds) {
-    inputBinds[p1Jump] = {cocos2d::KEY_Space, cocos2d::KEY_W,
-                          cocos2d::CONTROLLER_A, cocos2d::CONTROLLER_Up,
-                          cocos2d::CONTROLLER_RB};
-    inputBinds[p1Left] = {cocos2d::KEY_A, cocos2d::CONTROLLER_Left,
-                          cocos2d::CONTROLLER_LTHUMBSTICK_LEFT};
-    inputBinds[p1Right] = {cocos2d::KEY_D, cocos2d::CONTROLLER_Right,
-                           cocos2d::CONTROLLER_LTHUMBSTICK_RIGHT};
-
-    inputBinds[p2Jump] = {cocos2d::KEY_Up, cocos2d::CONTROLLER_LB};
-    inputBinds[p2Left] = {cocos2d::KEY_Left,
-                          cocos2d::CONTROLLER_RTHUMBSTICK_LEFT};
-    inputBinds[p2Right] = {cocos2d::KEY_Right,
-                           cocos2d::CONTROLLER_RTHUMBSTICK_RIGHT};
+  if (!cbfRingSupported()) {
     return;
   }
-
   auto cbf = Loader::get()->getLoadedMod("syzzi.click_between_frames");
-  if (!cbf) {
+  auto manager = GJKeybindManager::sharedState();
+  if (!cbf || !manager) {
     return;
   }
   enableRightClick = cbf->getSettingValue<bool>("right-click");
 
-  v = customKeybinds->getSettingValue<std::vector<geode::Keybind>>("jump-p1");
-  for (size_t i = 0; i < v.size(); i++)
-    binds[p1Jump].emplace(v[i].key);
-
-  v = customKeybinds->getSettingValue<std::vector<geode::Keybind>>(
-      "move-left-p1");
-  for (size_t i = 0; i < v.size(); i++)
-    binds[p1Left].emplace(v[i].key);
-
-  v = customKeybinds->getSettingValue<std::vector<geode::Keybind>>(
-      "move-right-p1");
-  for (size_t i = 0; i < v.size(); i++)
-    binds[p1Right].emplace(v[i].key);
-
-  v = customKeybinds->getSettingValue<std::vector<geode::Keybind>>("jump-p2");
-  for (size_t i = 0; i < v.size(); i++)
-    binds[p2Jump].emplace(v[i].key);
-
-  v = customKeybinds->getSettingValue<std::vector<geode::Keybind>>(
-      "move-left-p2");
-  for (size_t i = 0; i < v.size(); i++)
-    binds[p2Left].emplace(v[i].key);
-
-  v = customKeybinds->getSettingValue<std::vector<geode::Keybind>>(
-      "move-right-p2");
-  for (size_t i = 0; i < v.size(); i++)
-    binds[p2Right].emplace(v[i].key);
-
-  inputBinds = binds;
+  // the game's action ids, in its own order
+  constexpr std::array<std::pair<GameAction, int>, 6> actions = {{
+      {p1Jump, 10001},
+      {p2Jump, 10002},
+      {p1Left, 10003},
+      {p1Right, 10004},
+      {p2Left, 10005},
+      {p2Right, 10006},
+  }};
+  for (auto const &[action, id] : actions) {
+    inputBinds[action].clear();
+    for (int key : manager->chordsForAction(id)) {
+      inputBinds[action].emplace(static_cast<size_t>(key));
+    }
+  }
 }
 
 static bool isCbfClickTarget(bool player2, bool player2Block,
