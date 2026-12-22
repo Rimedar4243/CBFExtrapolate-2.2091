@@ -755,9 +755,35 @@ struct ObjectMotion {
     CCPoint position;
   };
 
+  struct Rotated {
+    CCSprite *sprite;
+    float x, y;
+  };
+
+  // Rotate, follow and scale triggers move every object of a group in its own
+  // way, so there each visible object is followed by itself: what the last two
+  // steps did to it. Only groups such a trigger works on right now.
+  struct Track {
+    double x = 0, y = 0;
+    float angle = 0;
+    bool known = false; // seen in the step before
+    bool owner = false; // an object can be in two of these groups
+    float moveX = 0, moveY = 0, turn = 0;
+    float prevX = 0, prevY = 0, prevTurn = 0;
+  };
+  struct TrackedGroup {
+    Ref<CCArray> objects;
+    std::vector<Track> tracks;
+    uint64_t step = 0;
+  };
+
   std::unordered_map<CCArray *, Group> groups;
   std::vector<Group *> moving; // the groups moved in the last step
+  std::unordered_map<CCArray *, TrackedGroup> trackedGroups;
+  std::vector<TrackedGroup *> tracked; // the ones followed in the last step
+  std::vector<uint32_t> followedIn; // by object ID: the last step that did
   std::vector<Shifted> shifted;
+  std::vector<Rotated> rotated;
   uint64_t step = 1;
   bool hasLast = false;
   CCPoint lastPlayer = {0, 0}, lastCamera = {0, 0};
@@ -766,12 +792,16 @@ struct ObjectMotion {
   void clear() {
     moving.clear();
     groups.clear();
+    tracked.clear();
+    trackedGroups.clear();
+    std::fill(followedIn.begin(), followedIn.end(), 0u);
     hasLast = false;
     playerX = playerY = cameraX = cameraY = Leader();
   }
 
   void beginStep(CCPoint player, CCPoint camera) {
     moving.clear();
+    tracked.clear();
     step++;
     auto advance = [this](Leader &leader, float now, float before) {
       leader.prev = leader.step;
@@ -808,6 +838,83 @@ struct ObjectMotion {
     moving.push_back(&group);
   }
 
+  bool isFollowed(GameObject *object) const {
+    auto id = static_cast<size_t>(object->m_uniqueID);
+    return id < followedIn.size() &&
+           followedIn[id] == static_cast<uint32_t>(step);
+  }
+
+  // marks the object as followed in this step, false if it already is or if
+  // it has no usable ID
+  bool claim(GameObject *object) {
+    constexpr size_t kMaxID = 4'000'000;
+    if (object->m_uniqueID < 0) {
+      return false;
+    }
+    auto id = static_cast<size_t>(object->m_uniqueID);
+    if (id >= kMaxID) {
+      return false;
+    }
+    if (id >= followedIn.size()) {
+      followedIn.resize(std::min(kMaxID, id + id / 4 + 1024), 0u);
+    }
+    if (followedIn[id] == static_cast<uint32_t>(step)) {
+      return false;
+    }
+    followedIn[id] = static_cast<uint32_t>(step);
+    return true;
+  }
+
+  // Called after GD has done the step: notes what it did to the objects of a
+  // group with a running rotate, follow or scale trigger. Reads only.
+  void follow(CCArray *objects) {
+    if (!objects || objects->count() == 0) {
+      return;
+    }
+    auto &group = trackedGroups[objects];
+    if (group.step == step) {
+      return;
+    }
+    if (!group.objects) {
+      group.objects = objects;
+    }
+    bool continuing = group.step + 1 == step;
+    group.step = step;
+    unsigned int count = objects->count();
+    if (group.tracks.size() != count) {
+      group.tracks.assign(count, Track());
+    }
+    for (unsigned int i = 0; i < count; ++i) {
+      auto object = static_cast<GameObject *>(objects->objectAtIndex(i));
+      Track &track = group.tracks[i];
+      track.owner = false;
+      if (!object || !object->isVisible() || !object->getParent()) {
+        track.known = false;
+        continue;
+      }
+      double x = object->m_positionX;
+      double y = object->m_positionY;
+      float angle = object->getRotationX();
+      if (track.known && continuing) {
+        track.prevX = track.moveX;
+        track.prevY = track.moveY;
+        track.prevTurn = track.turn;
+        track.moveX = static_cast<float>(x - track.x);
+        track.moveY = static_cast<float>(y - track.y);
+        track.turn = angle - track.angle;
+        track.owner = claim(object);
+      } else {
+        // first seen: until the next step it is drawn like before
+        track.moveX = track.moveY = track.turn = 0.f;
+      }
+      track.x = x;
+      track.y = y;
+      track.angle = angle;
+      track.known = true;
+    }
+    tracked.push_back(&group);
+  }
+
   // How far ahead a group is drawn on one axis. A group that moves like the
   // player or the camera stays exactly with it. Any other movement goes on as
   // long as it is steady: a jump or a move that just started is not continued,
@@ -830,6 +937,64 @@ struct ObjectMotion {
       steady = std::fabs(rest) < std::fabs(restBefore) ? rest : restBefore;
     }
     return (leader ? leader->ahead : 0.0) + steady * std::min(steps, 2.0);
+  }
+
+  // Turns a sprite for the draw only. CCSprite's setters skip GameObject's,
+  // which would touch the hitbox.
+  void turnSprite(CCSprite *sprite, float angle) {
+    rotated.push_back({sprite, sprite->getRotationX(), sprite->getRotationY()});
+    sprite->CCSprite::setRotationX(rotated.back().x + angle);
+    sprite->CCSprite::setRotationY(rotated.back().y + angle);
+  }
+
+  void shiftTracked(double steps, double xScale) {
+    for (auto *group : tracked) {
+      CCArray *objects = group->objects;
+      size_t count = std::min<size_t>(objects->count(), group->tracks.size());
+      for (size_t i = 0; i < count; ++i) {
+        const Track &track = group->tracks[i];
+        if (!track.owner) {
+          continue;
+        }
+        auto object = static_cast<GameObject *>(
+            objects->objectAtIndex(static_cast<unsigned int>(i)));
+        if (!object || !object->isVisible() || !object->getParent()) {
+          continue;
+        }
+        double x = ahead(track.moveX, track.prevX, playerX, cameraX, steps);
+        double y = ahead(track.moveY, track.prevY, playerY, cameraY, steps);
+        if (std::isfinite(x) && std::isfinite(y) &&
+            (std::fabs(x) >= 0.01 || std::fabs(y) >= 0.01)) {
+          CCPoint position = object->getPosition();
+          shifted.push_back({object, position});
+          object->GameObject::setPosition(
+              {position.x + static_cast<float>(x * xScale),
+               position.y + static_cast<float>(y)});
+        }
+
+        // a turn that goes on (not a snap), and not while a mirror portal
+        // turns everything over
+        if (xScale != 1.0 || !(track.turn * track.prevTurn > 0.f) ||
+            object->m_hasFollower) {
+          continue;
+        }
+        float steady = std::fabs(track.turn) < std::fabs(track.prevTurn)
+                           ? track.turn
+                           : track.prevTurn;
+        float angle = steady * static_cast<float>(std::min(steps, 2.0));
+        if (std::fabs(steady) > 30.f || std::fabs(angle) < 0.02f) {
+          continue;
+        }
+        turnSprite(object, angle);
+        // the sprites GD turns together with the object
+        if (object->m_glowSprite) {
+          turnSprite(object->m_glowSprite, angle);
+        }
+        if (object->m_colorSprite && !object->m_colorSpriteLocked) {
+          turnSprite(object->m_colorSprite, angle);
+        }
+      }
+    }
   }
 
   // The mirror portal's transition moves every active object towards its
@@ -870,6 +1035,7 @@ struct ObjectMotion {
     playerY.ahead = playerAhead.y;
     cameraX.ahead = cameraAhead.x;
     cameraY.ahead = cameraAhead.y;
+    shiftTracked(steps, xScale);
     for (auto *group : moving) {
       double x = ahead(group->x, group->prevX, playerX, cameraX, steps);
       double y = ahead(group->y, group->prevY, playerY, cameraY, steps);
@@ -883,6 +1049,9 @@ struct ObjectMotion {
         auto object = static_cast<GameObject *>(objects->objectAtIndex(i));
         if (!object || !object->isVisible() || !object->getParent()) {
           continue;
+        }
+        if (!tracked.empty() && isFollowed(object)) {
+          continue; // its whole movement is already in shiftTracked()
         }
         CCPoint position = object->getPosition();
         shifted.push_back({object, position});
@@ -899,21 +1068,35 @@ struct ObjectMotion {
       it->object->GameObject::setPosition(it->position);
     }
     shifted.clear();
+    for (auto it = rotated.rbegin(); it != rotated.rend(); ++it) {
+      it->sprite->CCSprite::setRotationX(it->x);
+      it->sprite->CCSprite::setRotationY(it->y);
+    }
+    rotated.clear();
   }
 };
 
 // Prediction check, object part: how many objects are drawn ahead per frame
 // and what that costs.
 struct ObjectCheck {
-  uint64_t frames = 0, objects = 0;
+  uint64_t frames = 0, objects = 0, turned = 0, steps = 0;
   size_t most = 0;
   double seconds = 0, longest = 0;
+  double stepSeconds = 0, longestStep = 0;
 
-  void add(size_t count, double spent) {
-    if (count == 0) {
+  // a physics step with running rotate, follow or scale triggers
+  void followed(double spent) {
+    steps++;
+    stepSeconds += spent;
+    longestStep = std::max(longestStep, spent);
+  }
+
+  void add(size_t count, size_t turnedCount, double spent) {
+    if (count == 0 && turnedCount == 0) {
       return;
     }
     frames++;
+    turned += turnedCount;
     objects += count;
     most = std::max(most, count);
     seconds += spent;
@@ -926,6 +1109,12 @@ struct ObjectCheck {
                 "average (most {}), {:.0f} us per frame (longest {:.0f})",
                 frames, objects / frames, most, 1e6 * seconds / frames,
                 1e6 * longest);
+    }
+    if (steps > 0) {
+      log::info("Object check: {} steps with rotate / follow triggers, {:.0f} "
+                "us per step (longest {:.0f}), {} sprites turned per frame",
+                steps, 1e6 * stepSeconds / steps, 1e6 * longestStep,
+                frames ? turned / frames : 0);
     }
     *this = ObjectCheck();
   }
@@ -2009,6 +2198,33 @@ class $modify(MyBGL, GJBaseGameLayer) {
                                          m_gameState.m_cameraPosition);
     }
     GJBaseGameLayer::processMoveActionsStep(dt, visibleFrame);
+    if (!g_softToggle && m_player1 && m_effectManager) {
+      double begin = g_predictionCheck ? getCurrentTimestamp() : 0.0;
+      auto &motion = m_fields->m_objectMotion;
+      for (auto *command : m_effectManager->m_rotationActionVector) {
+        if (command) {
+          motion.follow(phys::getGroup(this, command->m_targetGroupID));
+        }
+      }
+      for (auto *command : m_effectManager->m_transformActionVector) {
+        if (command) {
+          motion.follow(phys::getGroup(this, command->m_targetGroupID));
+        }
+      }
+      for (auto *node : m_effectManager->m_followActionVector) {
+        if (node) {
+          motion.follow(phys::getGroup(this, node->getTag()));
+        }
+      }
+      for (auto *node : m_effectManager->m_followPlayerActionVector) {
+        if (node) {
+          motion.follow(phys::getGroup(this, node->getTag()));
+        }
+      }
+      if (g_predictionCheck && !motion.tracked.empty()) {
+        g_objectCheck.followed(getCurrentTimestamp() - begin);
+      }
+    }
   }
 
   void moveObjects(CCArray *objects, double dx, double dy, bool lockPlayerY) {
@@ -3076,12 +3292,13 @@ class $modify(MyBGL, GJBaseGameLayer) {
       cost.draw = getCurrentTimestamp() - drawStart;
     }
 
-    if (!objectMotion.shifted.empty()) {
+    if (!objectMotion.shifted.empty() || !objectMotion.rotated.empty()) {
       double begin = g_predictionCheck ? getCurrentTimestamp() : 0.0;
       size_t count = objectMotion.shifted.size();
+      size_t turned = objectMotion.rotated.size();
       objectMotion.restore();
       if (g_predictionCheck) {
-        g_objectCheck.add(count,
+        g_objectCheck.add(count, turned,
                           objectTime + getCurrentTimestamp() - begin);
       }
     }

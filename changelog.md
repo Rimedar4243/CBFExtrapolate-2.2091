@@ -2,6 +2,7 @@
 - Camera extrapolation fixed: when the camera follows the icon up or down it now moves ahead together with it. Before, only the icon did, so it ran ahead of the camera and the level stuttered vertically, more so on screens with a lower refresh rate
 - The predicted camera is now stepped the same way the game does it, which keeps it exact at lower refresh rates
 - Objects moved by triggers are now drawn ahead together with the camera. Before, objects that travel with the player stayed behind and jittered on screen
+- Objects moved or turned by rotate, follow and scale triggers are drawn ahead too, so they no longer move in uneven steps next to the rest of the level
 - Spider orbs: the icon is no longer drawn too high right after the teleport
 - Jump pads that reverse direction are now part of the prediction
 - Mirror portals: the extrapolation keeps running while the level turns over. Before, it was switched off for the whole transition, so the icon, the camera and the level fell back to the physics steps
