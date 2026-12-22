@@ -92,6 +92,10 @@ void collisionCheckObjects(GJBaseGameLayer *pl, PlayerObject *player,
                            std::vector<GameObject *> *objects, int objectCount,
                            float dt, bool enableSolids = true);
 
+// the speed a predicted step got from a speed portal, 0 for none
+inline float speedChange = 0.f;
+void applySpeed(PlayerObject *player, float speed);
+
 void triggerObject(EffectGameObject *obj, GJBaseGameLayer *pl,
                    PlayerObject *player);
 void checkSpawnObjects(GJBaseGameLayer *pl, PlayerObject *player);

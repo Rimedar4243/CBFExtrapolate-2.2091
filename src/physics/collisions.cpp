@@ -68,35 +68,61 @@ void bumpPlayerFromGJBGL(GJBaseGameLayer *pl, PlayerObject *player,
 // and meaningless outside Windows. The bindings' own (virtual) getOrientedBox /
 // updateOrientedBox are used below instead.
 
-// Speed portals: player speed and the matching horizontal multiplier (the known
-// 251.2 / 311.6 / 387.4 / 468 / 576 units per second). Only these two
-// fields are set, and only on the fake player; the layer's own speed is real
-// game state and stays untouched.
+// GD's PlayerObject::updateTimeMod without its effects: the speed (the known
+// 251.2 / 311.6 / 387.4 / 468 / 576 units per second) with the jump strength
+// and the gravity that belong to it. Only ever called for a fake player; the
+// layer's own speed is real game state and stays untouched.
+void applySpeed(PlayerObject *player, float speed) {
+  if (speed == 0.7f) {
+    player->m_yStart = 10.620032;
+    player->m_gravity = 0.940199;
+    player->m_speedMultiplier = 5.980003;
+  } else if (speed == 0.9f) {
+    player->m_yStart = 11.180032;
+    player->m_gravity = 0.958199;
+    player->m_speedMultiplier = 5.770002;
+  } else if (speed == 1.1f) {
+    player->m_yStart = 11.420032;
+    player->m_gravity = 0.957199;
+    player->m_speedMultiplier = 5.870002;
+  } else if (speed == 1.3f || speed == 1.6f) {
+    player->m_yStart = 11.230032;
+    player->m_gravity = 0.961199;
+    player->m_speedMultiplier = 6.000002;
+  }
+  player->m_playerSpeed = speed;
+
+  if (player->m_isBall && !player->m_isLocked && !player->m_isDashing) {
+    player->m_isRotating = false;
+    player->m_ballSpinning = false;
+    player->m_isBallRotating = false;
+    player->m_rotationSpeed = 0.0;
+    player->runBallRotation(1.0);
+  }
+}
+
 static bool applySpeedPortal(PlayerObject *player, int objectID) {
   switch (objectID) {
   case 200:
-    player->m_playerSpeed = 0.7f;
-    player->m_speedMultiplier = 5.98;
-    return true;
+    speedChange = 0.7f;
+    break;
   case 201:
-    player->m_playerSpeed = 0.9f;
-    player->m_speedMultiplier = 5.77;
-    return true;
+    speedChange = 0.9f;
+    break;
   case 202:
-    player->m_playerSpeed = 1.1f;
-    player->m_speedMultiplier = 5.87;
-    return true;
+    speedChange = 1.1f;
+    break;
   case 203:
-    player->m_playerSpeed = 1.3f;
-    player->m_speedMultiplier = 6.0;
-    return true;
+    speedChange = 1.3f;
+    break;
   case 1334:
-    player->m_playerSpeed = 1.6f;
-    player->m_speedMultiplier = 6.0;
-    return true;
+    speedChange = 1.6f;
+    break;
   default:
     return false;
   }
+  applySpeed(player, speedChange);
+  return true;
 }
 
 void collisionCheckObjects(GJBaseGameLayer *pl, PlayerObject *player,

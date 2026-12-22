@@ -1730,6 +1730,13 @@ class $modify(MyBGL, GJBaseGameLayer) {
     PlayerObject *m_fakePlayer2 = nullptr;
     bool m_enableSolidCollisions = true;
     double m_teleportYOffset = 0.0;
+    // A speed portal on the predicted path of P1 / P2, and when it is reached
+    // (on P1's physics clock). GD changes the speed of both players at once.
+    struct SpeedAhead {
+      float speed = 0.f;
+      double time = 0.0;
+    };
+    std::array<SpeedAhead, 2> m_speedAhead{};
     double m_frameDt = 0.0;
     FramePacer m_pacer;
     ObjectMotion m_objectMotion;
@@ -2430,15 +2437,33 @@ class $modify(MyBGL, GJBaseGameLayer) {
             player->m_isDead = false;
           };
 
+          bool isP2 = &state == &m_fields->p2;
+          auto &ownSpeed = m_fields->m_speedAhead[isP2 ? 1 : 0];
+          ownSpeed = {};
+          auto otherSpeed = m_fields->m_speedAhead[isP2 ? 0 : 1];
+          double clock = m_fields->p1.simulated;
+          if (!m_gameState.m_isDualMode || otherSpeed.time <= clock) {
+            otherSpeed = {}; // none, or already part of the real players
+          }
+
           auto updatePlayerSubstepped = [&](double dtFrames) {
             constexpr double kStepFrames = 0.25;
             double remaining = dtFrames;
             while (remaining > 1e-9) {
               double chunk = std::min(remaining, kStepFrames);
+              if (otherSpeed.speed != 0.f && otherSpeed.time <= clock + 1e-9) {
+                phys::applySpeed(player, otherSpeed.speed);
+                otherSpeed = {};
+              }
+              clock += chunk / 60.0;
+              phys::speedChange = 0.f;
               CCPoint stepStart = player->m_position;
               CCPoint checkStart = player->getPosition();
               bool wasWave = player->m_isDart;
               updatePlayerStep(chunk);
+              if (phys::speedChange != 0.f) {
+                ownSpeed = {phys::speedChange, clock};
+              }
               if (wasWave && player->m_isDart && !player->m_isSideways) {
                 CCPoint moved = player->m_position - stepStart;
                 int sign = verticalSign(moved.y);
@@ -2581,6 +2606,11 @@ class $modify(MyBGL, GJBaseGameLayer) {
       }
 
       syncFakePlayer(fake, real);
+      // A speed portal touched in the last physics step: GD changes the speed
+      // at the start of the next one, so the prediction starts with it.
+      if (m_gameState.m_timeModRelated != 0.f) {
+        phys::applySpeed(fake, m_gameState.m_timeModRelated);
+      }
       if (mirroring) {
         // the prediction starts from the player's place in the level
         double back = real->m_position.x - real->getPositionX();
@@ -3264,6 +3294,7 @@ class $modify(MyPlayLayer, PlayLayer) {
       // the level clock jumps on a reset: resync the presentation clock
       myGL->m_fields->m_pacer.invalidate();
       myGL->m_fields->m_objectMotion.clear();
+      myGL->m_fields->m_speedAhead = {};
     }
   }
 
