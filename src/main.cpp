@@ -44,6 +44,9 @@ static constexpr double kMaxCameraSpeed = 6000.0; // units per update-second
 static constexpr double kCameraSlack = 5.0;       // units
 static constexpr double kPhysicsTps = 240.0;
 static constexpr int kMaxCameraSteps = 8; // camera updates per drawn frame
+// Longest lead in platformer levels, in physics steps: a whole refresh at
+// 60 Hz and up.
+static constexpr int kMaxPlatformerSteps = 6;
 
 // (see below; the file is only on the machine the mod is tested on)
 static bool hasPredictionCheckFile() {
@@ -524,7 +527,7 @@ struct PlayerState {
   int turnCount = 0;
 
   // Platformer levels: where the last two whole physics steps started (see
-  // platformerStep).
+  // platformerSteps).
   CCPoint stepStart = {0, 0};
   CCPoint prevStepStart = {0, 0};
   int stepStarts = 0;
@@ -771,6 +774,7 @@ struct ObjectMotion {
     CCSprite *sprite;
     float x, y;
   };
+  using Scaled = Rotated;
 
   // Rotate, follow and scale triggers move every object of a group in its own
   // way, so there each visible object is followed by itself: what the last two
@@ -782,6 +786,8 @@ struct ObjectMotion {
     bool owner = false; // an object can be in two of these groups
     float moveX = 0, moveY = 0, turn = 0;
     float prevX = 0, prevY = 0, prevTurn = 0;
+    float scaleX = 1, scaleY = 1; // its size, and how much that changed
+    float growX = 0, growY = 0, prevGrowX = 0, prevGrowY = 0;
   };
   struct TrackedGroup {
     Ref<CCArray> objects;
@@ -796,6 +802,7 @@ struct ObjectMotion {
   std::vector<uint32_t> followedIn; // by object ID: the last step that did
   std::vector<Shifted> shifted;
   std::vector<Rotated> rotated;
+  std::vector<Scaled> scaled;
   uint64_t step = 1;
   bool hasLast = false;
   CCPoint lastPlayer = {0, 0}, lastCamera = {0, 0};
@@ -907,6 +914,10 @@ struct ObjectMotion {
       double x = object->m_positionX;
       double y = object->m_positionY;
       float angle = object->getRotationX();
+      // (GD updates these in every step, the sprite's own scale only once per
+      // frame)
+      float scaleX = object->m_scaleX;
+      float scaleY = object->m_scaleY;
       if (track.known && continuing) {
         track.prevX = track.moveX;
         track.prevY = track.moveY;
@@ -914,14 +925,21 @@ struct ObjectMotion {
         track.moveX = static_cast<float>(x - track.x);
         track.moveY = static_cast<float>(y - track.y);
         track.turn = angle - track.angle;
+        track.prevGrowX = track.growX;
+        track.prevGrowY = track.growY;
+        track.growX = scaleX - track.scaleX;
+        track.growY = scaleY - track.scaleY;
         track.owner = claim(object);
       } else {
         // first seen: until the next step it is drawn like before
         track.moveX = track.moveY = track.turn = 0.f;
+        track.growX = track.growY = 0.f;
       }
       track.x = x;
       track.y = y;
       track.angle = angle;
+      track.scaleX = scaleX;
+      track.scaleY = scaleY;
       track.known = true;
     }
     tracked.push_back(&group);
@@ -959,6 +977,51 @@ struct ObjectMotion {
     sprite->CCSprite::setRotationY(rotated.back().y + angle);
   }
 
+  // The size on one axis after `steps` more steps, compared with now.
+  static float growth(float size, float grow, float before, double steps) {
+    if (!(grow * before > 0.f) || std::fabs(size) < 0.01f) {
+      return 1.f;
+    }
+    float steady = std::fabs(grow) < std::fabs(before) ? grow : before;
+    float ratio =
+        1.f + steady * static_cast<float>(std::min(steps, 2.0)) / size;
+    // a jump to another size is no growth
+    return std::isfinite(ratio) && ratio > 0.8f && ratio < 1.25f ? ratio : 1.f;
+  }
+
+  // CCSprite's setters again: the drawing only, not the hitbox
+  void scaleSprite(CCSprite *sprite, float x, float y) {
+    scaled.push_back({sprite, sprite->getScaleX(), sprite->getScaleY()});
+    sprite->CCSprite::setScaleX(scaled.back().x * x);
+    sprite->CCSprite::setScaleY(scaled.back().y * y);
+  }
+
+  // How far a solid object moves in one step, for an icon that is about to
+  // reach it. False when it turns or follows something.
+  bool stepOf(GJBaseGameLayer *layer, GameObject *object, CCPoint &out) {
+    out = CCPoint(0.f, 0.f);
+    if (!tracked.empty() && isFollowed(object)) {
+      return false;
+    }
+    if (moving.empty() || !object->m_groups) {
+      return true;
+    }
+    int count = std::min<int>(object->m_groupCount, 10);
+    for (int i = 0; i < count; ++i) {
+      auto it = groups.find(phys::getGroup(layer, (*object->m_groups)[i]));
+      if (it == groups.end() || it->second.step != step) {
+        continue;
+      }
+      const Group &group = it->second;
+      auto steady = [](double a, double b) {
+        return a * b > 0.0 ? (std::fabs(a) < std::fabs(b) ? a : b) : 0.0;
+      };
+      out.x += static_cast<float>(steady(group.x, group.prevX));
+      out.y += static_cast<float>(steady(group.y, group.prevY));
+    }
+    return true;
+  }
+
   void shiftTracked(double steps, double xScale) {
     for (auto *group : tracked) {
       CCArray *objects = group->objects;
@@ -982,6 +1045,19 @@ struct ObjectMotion {
           object->GameObject::setPosition(
               {position.x + static_cast<float>(x * xScale),
                position.y + static_cast<float>(y)});
+        }
+
+        float growX = growth(track.scaleX, track.growX, track.prevGrowX, steps);
+        float growY = growth(track.scaleY, track.growY, track.prevGrowY, steps);
+        if (!object->m_hasFollower && (std::fabs(growX - 1.f) > 0.0002f ||
+                                       std::fabs(growY - 1.f) > 0.0002f)) {
+          scaleSprite(object, growX, growY);
+          if (object->m_glowSprite) {
+            scaleSprite(object->m_glowSprite, growX, growY);
+          }
+          if (object->m_colorSprite && !object->m_colorSpriteLocked) {
+            scaleSprite(object->m_colorSprite, growX, growY);
+          }
         }
 
         // a turn that goes on (not a snap), and not while a mirror portal
@@ -1085,6 +1161,11 @@ struct ObjectMotion {
       it->sprite->CCSprite::setRotationY(it->y);
     }
     rotated.clear();
+    for (auto it = scaled.rbegin(); it != scaled.rend(); ++it) {
+      it->sprite->CCSprite::setScaleX(it->x);
+      it->sprite->CCSprite::setScaleY(it->y);
+    }
+    scaled.clear();
   }
 };
 
@@ -1505,30 +1586,45 @@ static double rotationLead(PlayerObject *player, PlayerObject *fake,
 }
 
 // Platformer levels are drawn without a simulated copy of the player: the
-// icon goes on for the part of a physics step that has not been simulated yet,
-// the way it moved in the last one. Nothing in the level can be touched that
-// way (items, checkpoints, moving platforms). This is how far it moves in one
-// step; false when that is not known, or when the icon jumped to another place.
-static bool platformerStep(PlayerObject *player, const PlayerState &state,
-                           CCPoint &perStep) {
+// icon goes on the way it moved in the last physics steps, up to the next
+// solid block. Nothing in the level can be touched that way (items,
+// checkpoints, moving platforms). This is how far it moved in the last two
+// steps; false when that is not known, or when it jumped to another place.
+static bool platformerSteps(PlayerObject *player, const PlayerState &state,
+                            CCPoint &now, CCPoint &before) {
   if (state.stepStarts < 2 || player->m_isLocked || player->m_isDead) {
     return false;
   }
-  CCPoint now = player->getPosition() - state.stepStart;
-  CCPoint before = state.stepStart - state.prevStepStart;
+  now = player->getPosition() - state.stepStart;
+  before = state.stepStart - state.prevStepStart;
   constexpr float kJump = 30.f; // further than this in one step: a teleport
   for (float moved : {now.x, now.y, before.x, before.y}) {
     if (!std::isfinite(moved) || std::fabs(moved) >= kJump) {
       return false;
     }
   }
-  // only a movement that goes on: one that starts or turns around is not known
-  // to until the next step, one that slows down is not overshot
-  auto steady = [](float a, float b) {
-    return a * b > 0.f ? (std::fabs(a) < std::fabs(b) ? a : b) : 0.f;
-  };
-  perStep = CCPoint(steady(now.x, before.x), steady(now.y, before.y));
   return true;
+}
+
+// The movement on one axis in the ahead-th step from now (1: the next one).
+// Under gravity it keeps changing by the same amount, through the top of a
+// jump too. Otherwise only a movement that goes on counts: one that starts or
+// turns around is not known to until the next step, one that slows down slows
+// down further, one that speeds up may already be at its limit.
+static float platformerGlide(float now, float before, int ahead, bool falling) {
+  constexpr float kGravityStep = 0.2f; // more is a jump, a landing, a pad
+  float change = now - before;
+  if (falling && std::fabs(change) < kGravityStep) {
+    return now + change * static_cast<float>(ahead);
+  }
+  if (!(now * before > 0.f)) {
+    return 0.f;
+  }
+  if (std::fabs(now) >= std::fabs(before)) {
+    return before;
+  }
+  float next = now + change * static_cast<float>(ahead);
+  return next * now > 0.f ? next : 0.f;
 }
 
 // The rest of the state GD's movement code carries from one step to the next.
@@ -2266,6 +2362,68 @@ class $modify(MyBGL, GJBaseGameLayer) {
            (m_player2 && m_player2->m_isPlatformer);
   }
 
+  // Platformer levels: how much of `shift` the icon can go before it would be
+  // inside a solid block, `steps` physics steps from now. Looks only at the
+  // blocks GD itself found around the player in its last step, and changes
+  // nothing.
+  CCPoint stopAtSolids(PlayerObject *player, CCPoint shift, double steps) {
+    constexpr float kSlack = 1.f; // a block the icon stands on is no wall
+    float half = (player->m_isDart ? 5.f : 15.f) * player->m_vehicleSize;
+    CCPoint at = player->getPosition();
+    float left = at.x - half, right = at.x + half;
+    float bottom = at.y - half, top = at.y + half;
+    float reach = std::fabs(shift.x) + std::fabs(shift.y) + 30.f;
+    size_t count = std::min<size_t>(std::max(m_solidCollisionObjectsCount, 0),
+                                    m_solidCollisionObjects.size());
+    for (size_t i = 0; i < count; ++i) {
+      GameObject *object = m_solidCollisionObjects[i];
+      if (!object ||
+          (object->m_objectType != GameObjectType::Solid &&
+           object->m_objectType != GameObjectType::Breakable) ||
+          object->m_isGroupDisabled || object->m_isDisabled ||
+          object->m_isNoTouch || object->m_objectRadius > 0.f ||
+          object->m_shouldUseOuterOb) {
+        continue;
+      }
+      CCRect rect = object->getObjectRect();
+      if (rect.getMinX() > right + reach || rect.getMaxX() < left - reach ||
+          rect.getMinY() > top + reach || rect.getMaxY() < bottom - reach) {
+        continue;
+      }
+      CCPoint blockStep;
+      if (!m_fields->m_objectMotion.stepOf(this, object, blockStep)) {
+        continue;
+      }
+      // the icon as seen from the block
+      CCPoint block = blockStep * static_cast<float>(steps);
+      CCPoint seen = shift - block;
+      bool above = right - kSlack > rect.getMinX() &&
+                   left + kSlack < rect.getMaxX();
+      bool beside = top - kSlack > rect.getMinY() &&
+                    bottom + kSlack < rect.getMaxY();
+      // one-way blocks only stop a fall
+      bool stopsDown = !object->m_isPassable || !player->m_isUpsideDown;
+      bool stopsUp = !object->m_isPassable || player->m_isUpsideDown;
+      if (above && stopsDown && bottom + kSlack >= rect.getMaxY()) {
+        seen.y = std::max(seen.y, std::min(0.f, rect.getMaxY() - bottom));
+      } else if (above && stopsUp && top - kSlack <= rect.getMinY()) {
+        seen.y = std::min(seen.y, std::max(0.f, rect.getMinY() - top));
+      } else if (beside && !object->m_isPassable) {
+        if (left + kSlack >= rect.getMaxX()) {
+          seen.x = std::max(seen.x, std::min(0.f, rect.getMaxX() - left));
+        } else if (right - kSlack <= rect.getMinX()) {
+          seen.x = std::min(seen.x, std::max(0.f, rect.getMinX() - right));
+        }
+      }
+      shift = seen + block;
+    }
+    constexpr float kGround = 90.f;
+    if (bottom + kSlack >= kGround) {
+      shift.y = std::max(shift.y, std::min(0.f, kGround - bottom));
+    }
+    return shift;
+  }
+
   // Both only take notes for the draw (see ObjectMotion): GD's own function
   // runs with exactly the arguments it was called with.
   void processMoveActionsStep(float dt, bool visibleFrame) {
@@ -2402,7 +2560,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
     };
     hideFakePlayers();
 
-    // drawn ahead in a simpler way, see platformerStep()
+    // drawn ahead in a simpler way, see platformerSteps()
     bool platformer = inPlatformer();
 
     bool paused = playLayer->getChildByType<PauseLayer>(0) != nullptr ||
@@ -2631,8 +2789,9 @@ class $modify(MyBGL, GJBaseGameLayer) {
       }
       double quantum = stepQuantum();
       double advance;
-      if (platformer) {
-        // Only the part of a step the clock is ahead of the physics: enough
+      if (platformer && m_gameState.m_isDualMode) {
+        // GD's list of blocks nearby is that of the last player only. Without
+        // it only the part of a step the clock is ahead of the physics: enough
         // for even movement, and never further than the next step.
         advance = usePacer ? pacer.phase : static_cast<double>(m_extraDelta);
         advance = std::isfinite(advance) ? std::clamp(advance, 0.0, quantum)
@@ -2654,6 +2813,9 @@ class $modify(MyBGL, GJBaseGameLayer) {
         advance = 0.0;
       } else if (advance > kMaxPredictSeconds) {
         advance = kMaxPredictSeconds;
+      }
+      if (platformer) {
+        advance = std::min(advance, kMaxPlatformerSteps * quantum);
       }
       advanceCache = advance;
       return advance;
@@ -2981,9 +3143,11 @@ class $modify(MyBGL, GJBaseGameLayer) {
         return;
       }
 
-      CCPoint perStep = {0, 0};
-      if (platformer && (renderAdvanceSeconds() <= 1e-7 ||
-                         !platformerStep(real, state, perStep))) {
+      CCPoint movedNow = {0, 0};
+      CCPoint movedBefore = {0, 0};
+      if (platformer &&
+          (renderAdvanceSeconds() <= 1e-7 ||
+           !platformerSteps(real, state, movedNow, movedBefore))) {
         return;
       }
 
@@ -2994,20 +3158,41 @@ class $modify(MyBGL, GJBaseGameLayer) {
       (isP2 ? simulatedP2 : simulatedP1) = true;
 
       auto predictPlatformer = [&]() {
-        double advance = renderAdvanceSeconds();
-        CCPoint shift = perStep * static_cast<float>(advance / stepQuantum());
-        state.path[0] = {origPos + shift, origRob + shift, advance * 60.0, 0};
-        state.pathCount = 1;
+        double quantum = stepQuantum();
+        double left = renderAdvanceSeconds() / quantum; // in steps
+        bool sideways = real->m_isSideways;
+        bool stops = !m_gameState.m_isDualMode;
+        auto stepAhead = [&](int ahead) {
+          return CCPoint(
+              platformerGlide(movedNow.x, movedBefore.x, ahead, sideways),
+              platformerGlide(movedNow.y, movedBefore.y, ahead, !sideways));
+        };
+        CCPoint moved = {0, 0};
+        double done = 0.0;
+        state.pathCount = 0;
         state.turnCount = 0;
         state.hitAhead = false;
-        if (g_predictionCheck && stepQuantum() * kPhysicsTps > 0.999) {
+        for (int i = 1; left > 1e-6 && i <= kMaxPlatformerSteps + 1; ++i) {
+          double part = std::min(left, 1.0);
+          moved = moved + stepAhead(i) * static_cast<float>(part);
+          left -= part;
+          done += part;
+          CCPoint shift = stops ? stopAtSolids(real, moved, done) : moved;
+          state.path[state.pathCount++] = {origPos + shift, origRob + shift,
+                                           part * quantum * 60.0, 0};
+        }
+        if (g_predictionCheck && quantum * kPhysicsTps > 0.999) {
+          CCPoint next = stepAhead(1);
+          if (stops) {
+            next = stopAtSolids(real, next, 1.0);
+          }
           uint64_t step = state.realSteps + 1;
           auto &slot = state.predicted[step % state.predicted.size()];
           if (slot.step != step || slot.epoch != state.inputEpoch) {
             g_checkStats.recorded++;
           }
           slot = {step, state.inputEpoch, 1, isHoldingJump(real),
-                  origPos + perStep};
+                  origPos + next};
         }
       };
 
@@ -3063,14 +3248,19 @@ class $modify(MyBGL, GJBaseGameLayer) {
                           timeScale);
       };
 
-      if (platformer) {
-        predictPlatformer();
-      } else {
+      CCPoint fakePos = origPos;
+      CCPoint fakeRobPos = origRob;
+      if (!platformer) {
         predictWithFake();
+        fakePos = fake->getPosition();
+        fakeRobPos = fake->m_position;
+      } else {
+        predictPlatformer();
+        if (state.pathCount > 0) {
+          fakePos = state.path[state.pathCount - 1].pos;
+          fakeRobPos = state.path[state.pathCount - 1].robPos;
+        }
       }
-
-      CCPoint fakePos = platformer ? state.path[0].pos : fake->getPosition();
-      CCPoint fakeRobPos = platformer ? state.path[0].robPos : fake->m_position;
       // A wave sliding along a surface (D block) keeps its drawn height.
       // Only while it really slides: its height did not change over the last
       // physics steps. Some levels make a D block follow the wave all the
@@ -3427,7 +3617,8 @@ class $modify(MyBGL, GJBaseGameLayer) {
       cost.draw = getCurrentTimestamp() - drawStart;
     }
 
-    if (!objectMotion.shifted.empty() || !objectMotion.rotated.empty()) {
+    if (!objectMotion.shifted.empty() || !objectMotion.rotated.empty() ||
+        !objectMotion.scaled.empty()) {
       double begin = g_predictionCheck ? getCurrentTimestamp() : 0.0;
       size_t count = objectMotion.shifted.size();
       size_t turned = objectMotion.rotated.size();

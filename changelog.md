@@ -2,8 +2,8 @@
 - Camera extrapolation fixed: when the camera follows the icon up or down it now moves ahead together with it. Before, only the icon did, so it ran ahead of the camera and the level stuttered vertically, more so on screens with a lower refresh rate
 - The predicted camera is now stepped the same way the game does it, which keeps it exact at lower refresh rates
 - Objects moved by triggers are now drawn ahead together with the camera. Before, objects that travel with the player stayed behind and jittered on screen
-- Objects moved or turned by rotate, follow and scale triggers are drawn ahead too, so they no longer move in uneven steps next to the rest of the level
-- Platformer levels are drawn smoothly too: the icon, the camera and moving objects go on between two physics steps, which shows on refresh rates that do not divide 240. Only the drawing moves
+- Objects moved or turned by rotate, follow and scale triggers are drawn ahead too, and so is the size of the ones that grow or shrink, so they no longer move in uneven steps next to the rest of the level
+- Platformer levels are extrapolated too: the icon, the camera and moving objects are drawn ahead, and the icon stops at walls, floors and ceilings. Only the drawing moves
 - Moving objects keep the right lead while the level runs in slow motion
 - Spider orbs: the icon is no longer drawn too high right after the teleport
 - Jump pads that reverse direction are now part of the prediction
