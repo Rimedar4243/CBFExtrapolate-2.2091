@@ -1000,6 +1000,52 @@ struct TimingCheck {
 };
 static TimingCheck g_timingCheck;
 
+// Prediction check, cost part: how long the mod's own work and GD's drawing
+// take per frame, and what they took in the frames that came out too long.
+// Whatever is left of a frame is GD's update, the other mods and the driver.
+struct CostCheck {
+  struct Cost {
+    double snapshot = 0, own = 0, draw = 0; // own includes the snapshot
+  };
+
+  uint64_t frames = 0, slow = 0;
+  Cost sum, slowSum, last;
+  double lastStart = 0, slowTotal = 0, longestOwn = 0, longestDraw = 0;
+
+  void add(double start, const Cost &cost) {
+    double interval = start - lastStart;
+    if (lastStart > 0.0 && interval > 1.0 / 300.0 && interval < 0.25) {
+      slow++;
+      slowTotal += interval;
+      slowSum.own += last.own;
+      slowSum.draw += last.draw;
+    }
+    frames++;
+    sum.snapshot += cost.snapshot;
+    sum.own += cost.own;
+    sum.draw += cost.draw;
+    longestOwn = std::max(longestOwn, cost.own);
+    longestDraw = std::max(longestDraw, cost.draw);
+    last = cost;
+    lastStart = start;
+  }
+
+  void report() {
+    if (frames > 200) {
+      log::info("Cost check: mod {:.0f} us per frame (state copies {:.0f}, "
+                "longest {:.0f}), GD's drawing {:.0f} us (longest {:.0f}) | "
+                "{} slow frames of {:.0f} us: mod {:.0f}, drawing {:.0f}",
+                1e6 * sum.own / frames, 1e6 * sum.snapshot / frames,
+                1e6 * longestOwn, 1e6 * sum.draw / frames, 1e6 * longestDraw,
+                slow, slow ? 1e6 * slowTotal / slow : 0.0,
+                slow ? 1e6 * slowSum.own / slow : 0.0,
+                slow ? 1e6 * slowSum.draw / slow : 0.0);
+    }
+    *this = CostCheck();
+  }
+};
+static CostCheck g_costCheck;
+
 // A motion streak (the icon trail, the ship / UFO / swing fire) is drawn
 // from vertices built in its scheduled update, which ends at the player's
 // real position. For the draw its newest point is moved by the icon's lead;
@@ -1762,6 +1808,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
       g_cameraCheck.report();
       g_objectCheck.report();
       g_timingCheck.report();
+      g_costCheck.report();
       cleanUpFakePlayer(m_fakePlayer1);
       cleanUpFakePlayer(m_fakePlayer2);
     }
@@ -2069,8 +2116,13 @@ class $modify(MyBGL, GJBaseGameLayer) {
 
     // (the snapshot includes the camera tweens; restoreSimulationState below
     // puts them back whenever anything here could have changed them)
+    CostCheck::Cost cost;
+    double costStart = g_predictionCheck ? getCurrentTimestamp() : 0.0;
     auto &origGameState = m_fields->m_gameStateSnapshot;
     origGameState.capture(m_gameState);
+    if (g_predictionCheck) {
+      cost.snapshot = getCurrentTimestamp() - costStart;
+    }
     auto origCameraOffset = m_gameState.m_cameraOffset;
     auto origCameraZoom = m_gameState.m_cameraZoom;
     auto origCameraAngle = m_gameState.m_cameraAngle;
@@ -2114,7 +2166,11 @@ class $modify(MyBGL, GJBaseGameLayer) {
     // collision buffers and the camera box. Idempotent, so it is safe to run
     // both before the draw and after it.
     auto restoreSimulationState = [&]() {
+      double begin = g_predictionCheck ? getCurrentTimestamp() : 0.0;
       origGameState.restore(m_gameState);
+      if (g_predictionCheck) {
+        cost.snapshot += getCurrentTimestamp() - begin;
+      }
       m_solidCollisionObjectsCount = origSolidCount;
       m_solidCollisionObjectsIndex = origSolidIndex;
       m_solidCollisionObjects = origSolidObjects;
@@ -2981,7 +3037,11 @@ class $modify(MyBGL, GJBaseGameLayer) {
     }
 
     hideFakePlayers();
+    double drawStart = g_predictionCheck ? getCurrentTimestamp() : 0.0;
     GJBaseGameLayer::visit();
+    if (g_predictionCheck) {
+      cost.draw = getCurrentTimestamp() - drawStart;
+    }
 
     if (!objectMotion.shifted.empty()) {
       double begin = g_predictionCheck ? getCurrentTimestamp() : 0.0;
@@ -3060,6 +3120,10 @@ class $modify(MyBGL, GJBaseGameLayer) {
 
     m_fields->p1.steps = 0;
     m_fields->p2.steps = 0;
+    if (g_predictionCheck) {
+      cost.own = getCurrentTimestamp() - costStart - cost.draw;
+      g_costCheck.add(costStart, cost);
+    }
   }
 };
 
@@ -3287,6 +3351,7 @@ class $modify(MyPlayLayer, PlayLayer) {
     g_cameraCheck.report();
     g_objectCheck.report();
     g_timingCheck.report();
+    g_costCheck.report();
     auto myGL = static_cast<MyBGL *>(static_cast<GJBaseGameLayer *>(this));
     if (myGL) {
       myGL->m_fields->p1 = PlayerState();
