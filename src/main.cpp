@@ -720,6 +720,173 @@ struct CameraCheck {
 
 static CameraCheck g_cameraCheck;
 
+// Objects moved by triggers. GD moves them once per physics step, while the
+// icon and the camera are drawn ahead of that step: an object that travels
+// with the player ("lock to player") would slip back on screen and catch up
+// again with every step. What GD moved in the last step is noted here (read
+// only), and for the draw the visible objects are moved ahead like the camera.
+struct ObjectMotion {
+  struct Group {
+    Ref<CCArray> objects;
+    uint64_t step = 0;
+    double x = 0, y = 0;         // moved in that step
+    double prevX = 0, prevY = 0; // and in the one before it
+  };
+  // one axis of something the objects can be locked to
+  struct Leader {
+    double step = 0;  // moved in the last physics step
+    double prev = 0;  // and in the one before it
+    double ahead = 0; // how far ahead it is drawn in this frame
+  };
+  struct Shifted {
+    GameObject *object;
+    CCPoint position;
+  };
+
+  std::unordered_map<CCArray *, Group> groups;
+  std::vector<Group *> moving; // the groups moved in the last step
+  std::vector<Shifted> shifted;
+  uint64_t step = 1;
+  bool hasLast = false;
+  CCPoint lastPlayer = {0, 0}, lastCamera = {0, 0};
+  Leader playerX, playerY, cameraX, cameraY;
+
+  void clear() {
+    moving.clear();
+    groups.clear();
+    hasLast = false;
+    playerX = playerY = cameraX = cameraY = Leader();
+  }
+
+  void beginStep(CCPoint player, CCPoint camera) {
+    moving.clear();
+    step++;
+    auto advance = [this](Leader &leader, float now, float before) {
+      leader.prev = leader.step;
+      leader.step = hasLast ? static_cast<double>(now) - before : 0.0;
+    };
+    advance(playerX, player.x, lastPlayer.x);
+    advance(playerY, player.y, lastPlayer.y);
+    advance(cameraX, camera.x, lastCamera.x);
+    advance(cameraY, camera.y, lastCamera.y);
+    lastPlayer = player;
+    lastCamera = camera;
+    hasLast = true;
+  }
+
+  void record(CCArray *objects, double dx, double dy) {
+    if (!objects || (dx == 0.0 && dy == 0.0)) {
+      return;
+    }
+    auto &group = groups[objects];
+    if (group.step == step) {
+      group.x += dx;
+      group.y += dy;
+      return;
+    }
+    if (!group.objects) {
+      group.objects = objects;
+    }
+    bool continuing = group.step + 1 == step;
+    group.prevX = continuing ? group.x : 0.0;
+    group.prevY = continuing ? group.y : 0.0;
+    group.x = dx;
+    group.y = dy;
+    group.step = step;
+    moving.push_back(&group);
+  }
+
+  // How far ahead a group is drawn on one axis. A group that moves like the
+  // player or the camera stays exactly with it. Any other movement goes on as
+  // long as it is steady: a jump or a move that just started is not continued,
+  // and never for more than two steps, so a move that ends hardly overshoots.
+  static double ahead(double moved, double before, const Leader &player,
+                      const Leader &camera, double steps) {
+    const Leader *leader = nullptr;
+    double rest = moved;
+    for (auto *candidate : {&player, &camera}) {
+      double left = moved - candidate->step;
+      if (std::fabs(left) < 0.5 * std::fabs(moved) &&
+          std::fabs(left) + 0.001 < std::fabs(rest)) {
+        leader = candidate;
+        rest = left;
+      }
+    }
+    double restBefore = leader ? before - leader->prev : before;
+    double steady = 0.0;
+    if (rest * restBefore > 0.0) {
+      steady = std::fabs(rest) < std::fabs(restBefore) ? rest : restBefore;
+    }
+    return (leader ? leader->ahead : 0.0) + steady * std::min(steps, 2.0);
+  }
+
+  void shift(CCPoint playerAhead, CCPoint cameraAhead, double steps) {
+    playerX.ahead = playerAhead.x;
+    playerY.ahead = playerAhead.y;
+    cameraX.ahead = cameraAhead.x;
+    cameraY.ahead = cameraAhead.y;
+    for (auto *group : moving) {
+      double x = ahead(group->x, group->prevX, playerX, cameraX, steps);
+      double y = ahead(group->y, group->prevY, playerY, cameraY, steps);
+      if (!std::isfinite(x) || !std::isfinite(y) ||
+          (std::fabs(x) < 0.01 && std::fabs(y) < 0.01)) {
+        continue;
+      }
+      CCPoint offset = {static_cast<float>(x), static_cast<float>(y)};
+      CCArray *objects = group->objects;
+      for (unsigned int i = 0; i < objects->count(); ++i) {
+        auto object = static_cast<GameObject *>(objects->objectAtIndex(i));
+        if (!object || !object->isVisible() || !object->getParent()) {
+          continue;
+        }
+        CCPoint position = object->getPosition();
+        shifted.push_back({object, position});
+        // moves the sprites only: the position GD's physics and hitboxes use
+        // (m_positionX / m_positionY) is a different one and is not touched
+        object->GameObject::setPosition(position + offset);
+      }
+    }
+  }
+
+  // last one first: an object in two moving groups was moved twice
+  void restore() {
+    for (auto it = shifted.rbegin(); it != shifted.rend(); ++it) {
+      it->object->GameObject::setPosition(it->position);
+    }
+    shifted.clear();
+  }
+};
+
+// Prediction check, object part: how many objects are drawn ahead per frame
+// and what that costs.
+struct ObjectCheck {
+  uint64_t frames = 0, objects = 0;
+  size_t most = 0;
+  double seconds = 0, longest = 0;
+
+  void add(size_t count, double spent) {
+    if (count == 0) {
+      return;
+    }
+    frames++;
+    objects += count;
+    most = std::max(most, count);
+    seconds += spent;
+    longest = std::max(longest, spent);
+  }
+
+  void report() {
+    if (frames > 0) {
+      log::info("Object check: {} frames with moving objects, {} moved on "
+                "average (most {}), {:.0f} us per frame (longest {:.0f})",
+                frames, objects / frames, most, 1e6 * seconds / frames,
+                1e6 * longest);
+    }
+    *this = ObjectCheck();
+  }
+};
+static ObjectCheck g_objectCheck;
+
 // A motion streak (the icon trail, the ship / UFO / swing fire) is drawn
 // from vertices built in its scheduled update, which ends at the player's
 // real position. For the draw its newest point is moved by the icon's lead;
@@ -1426,6 +1593,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
     double m_teleportYOffset = 0.0;
     double m_frameDt = 0.0;
     FramePacer m_pacer;
+    ObjectMotion m_objectMotion;
 
     // Buffers the draw reuses every frame, so their memory is allocated once
     // per level instead of once per frame.
@@ -1446,6 +1614,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
       }
       g_checkStats.report("level closed");
       g_cameraCheck.report();
+      g_objectCheck.report();
       cleanUpFakePlayer(m_fakePlayer1);
       cleanUpFakePlayer(m_fakePlayer2);
     }
@@ -1635,6 +1804,23 @@ class $modify(MyBGL, GJBaseGameLayer) {
       cmd.m_timestamp = t;
       out.push_back(cmd);
     }
+  }
+
+  // Both only take notes for the draw (see ObjectMotion): GD's own function
+  // runs with exactly the arguments it was called with.
+  void processMoveActionsStep(float dt, bool visibleFrame) {
+    if (!g_softToggle && m_player1) {
+      m_fields->m_objectMotion.beginStep(m_player1->getPosition(),
+                                         m_gameState.m_cameraPosition);
+    }
+    GJBaseGameLayer::processMoveActionsStep(dt, visibleFrame);
+  }
+
+  void moveObjects(CCArray *objects, double dx, double dy, bool lockPlayerY) {
+    if (!g_softToggle) {
+      m_fields->m_objectMotion.record(objects, dx, dy);
+    }
+    GJBaseGameLayer::moveObjects(objects, dx, dy, lockPlayerY);
   }
 
   void update(float dt) override {
@@ -2494,8 +2680,31 @@ class $modify(MyBGL, GJBaseGameLayer) {
                            m_fields->p1.hitAhead, cameraExtrapolated);
     }
 
+    // objects moved by triggers go ahead together with the camera
+    auto &objectMotion = m_fields->m_objectMotion;
+    double objectTime = 0.0;
+    if (cameraExtrapolated && simulatedP1) {
+      double begin = g_predictionCheck ? getCurrentTimestamp() : 0.0;
+      objectMotion.shift(m_player1->getPosition() - origP1,
+                         m_gameState.m_cameraPosition - camState.cameraPosition,
+                         renderAdvanceSeconds() * kPhysicsTps);
+      if (g_predictionCheck) {
+        objectTime = getCurrentTimestamp() - begin;
+      }
+    }
+
     hideFakePlayers();
     GJBaseGameLayer::visit();
+
+    if (!objectMotion.shifted.empty()) {
+      double begin = g_predictionCheck ? getCurrentTimestamp() : 0.0;
+      size_t count = objectMotion.shifted.size();
+      objectMotion.restore();
+      if (g_predictionCheck) {
+        g_objectCheck.add(count,
+                          objectTime + getCurrentTimestamp() - begin);
+      }
+    }
 
     if (cameraExtrapolated) {
       // the camera only moves ahead with simulated players, so
@@ -2780,12 +2989,14 @@ class $modify(MyPlayLayer, PlayLayer) {
     }
     g_checkStats.report("attempt ended");
     g_cameraCheck.report();
+    g_objectCheck.report();
     auto myGL = static_cast<MyBGL *>(static_cast<GJBaseGameLayer *>(this));
     if (myGL) {
       myGL->m_fields->p1 = PlayerState();
       myGL->m_fields->p2 = PlayerState();
       // the level clock jumps on a reset: resync the presentation clock
       myGL->m_fields->m_pacer.invalidate();
+      myGL->m_fields->m_objectMotion.clear();
     }
   }
 
