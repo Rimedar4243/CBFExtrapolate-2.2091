@@ -1944,13 +1944,13 @@ class $modify(MyBGL, GJBaseGameLayer) {
           int waveSign =
               verticalSign(player->getPosition().y - state.lastPos.y);
 
-          // Prediction check: only whole steps of a prediction no click has
+          // Prediction check: only steps of a prediction no click has
           // changed yet line up one to one with GD's own steps (at time warp
           // 1 or more). Writes only the mod's own record.
           bool recordCheck = g_predictionCheck &&
                              stepQuantum() * kPhysicsTps > 0.999;
           int recordedSteps = 0;
-          auto recordStep = [&]() {
+          auto recordStep = [&](CCPoint stepStart, double fraction) {
             recordedSteps++;
             uint64_t step = state.realSteps + recordedSteps;
             auto &slot = state.predicted[step % state.predicted.size()];
@@ -1964,7 +1964,9 @@ class $modify(MyBGL, GJBaseGameLayer) {
             slot.ahead = recordedSteps;
             slot.holding = isHoldingJump(player);
             g_checkStats.recorded++;
-            slot.pos = player->getPosition();
+            // above 240 fps the lead is always a bit short of a whole step
+            slot.pos = stepStart + (player->getPosition() - stepStart) *
+                                       static_cast<float>(1.0 / fraction);
           };
 
           auto updatePlayerStep = [&](double dtFrames) {
@@ -2030,6 +2032,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
             while (remaining > 1e-9) {
               double chunk = std::min(remaining, kStepFrames);
               CCPoint stepStart = player->m_position;
+              CCPoint checkStart = player->getPosition();
               bool wasWave = player->m_isDart;
               updatePlayerStep(chunk);
               if (wasWave && player->m_isDart && !player->m_isSideways) {
@@ -2048,9 +2051,10 @@ class $modify(MyBGL, GJBaseGameLayer) {
                 m_fields->m_fakeHitHazard = false;
                 state.hitAhead = true;
               }
-              if (recordCheck && chunk == kStepFrames) {
-                recordStep();
-              } else {
+              if (recordCheck && chunk >= 0.8 * kStepFrames) {
+                recordStep(checkStart, chunk / kStepFrames);
+              }
+              if (chunk < kStepFrames) {
                 recordCheck = false;
               }
             }
@@ -2311,8 +2315,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
         // same smoothed advance as the players, so the camera (and the
         // ground / background it drags along) moves with the icon instead of
         // against it
-        double warpedDt = advanceSeconds;
-        float dtFloat = static_cast<float>(warpedDt);
+        float dtFloat = static_cast<float>(advanceSeconds);
 
         // only the camera tweens run ahead; the rest are dropped in place (the
         // game state is restored from the snapshot afterwards), so no new map
@@ -2331,8 +2334,11 @@ class $modify(MyBGL, GJBaseGameLayer) {
         m_gameState.updateTweenActions(dtFloat);
 #endif
 
+        // GD steps the tweens in seconds but the camera in 60ths of a second,
+        // like the players. In seconds the camera only eased 1/60 of the way:
+        // it stayed behind an icon it follows vertically.
         g_extrapolating = true;
-        this->updateCamera(dtFloat);
+        this->updateCamera(static_cast<float>(advanceSeconds * 60.0));
         g_extrapolating = false;
 
         // Sanity check before anything is drawn. A camera that moved much
