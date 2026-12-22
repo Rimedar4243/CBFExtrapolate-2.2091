@@ -1,3 +1,6 @@
+# 2.5.9
+- Icon trail fixed: once the trail lets go of the icon (after landing or a mode change), what is left of it fades out in place again instead of moving with the drawn icon
+
 # 2.5.8
 - D block extrapolation updated: a wave touching a D block is now extrapolated vertically too, and its drawn height is held only while it really slides along a surface
 - The wave trail, the icon trail (every game mode) and the ship / UFO / swing fire now end at the drawn icon instead of at the real player a little behind it. Only their drawing moves; it is put back after the draw

@@ -487,14 +487,15 @@ struct PlayerState {
   bool smoothRotation = false; // which of the two estimates angVel holds
 
   // Prediction check (debug setting). realSteps counts the real player's
-  // physics steps; inputEpoch changes whenever GD is about to process clicks,
-  // so a prediction made before them is never compared with a path they
-  // changed. predicted[] holds, per future step, the position the drawn
+  // physics steps; inputEpoch changes when a step was not a whole one, and
+  // holding is compared too, so a prediction is never compared with a path a
+  // later click changed. predicted[] holds, per future step, the position the drawn
   // prediction gave it.
   struct PredictedStep {
     uint64_t step = 0;
     uint32_t epoch = 0;
     int ahead = 0; // how many steps ahead it was predicted
+    bool holding = false;
     CCPoint pos = {0, 0};
   };
   uint64_t realSteps = 0;
@@ -506,20 +507,39 @@ struct PlayerState {
 // put the player once its physics reached the same step. Only reads, and only
 // when the "prediction-check" setting is on; the results go to the Geode log.
 struct PredictionCheckStats {
-  uint64_t samples = 0;
-  double sumError = 0.0;
-  double maxError = 0.0;
-  double maxErrorX = 0.0;
-  uint64_t over1 = 0;
-  uint64_t over5 = 0;
+  struct Mode {
+    uint64_t samples = 0;
+    double sumError = 0.0;
+    double maxError = 0.0;
+    double maxErrorX = 0.0;
+    uint64_t overHalf = 0;
+    uint64_t over2 = 0;
+  };
+  static constexpr std::array<const char *, 8> kModes = {
+      "cube", "ship", "ball", "ufo", "wave", "robot", "spider", "swing"};
+  std::array<Mode, 8> modes{};
+  // what happened to the predictions, to tell "no error" from "not measured"
+  uint64_t realSteps = 0;
+  uint64_t recorded = 0;
+  uint64_t skippedInput = 0;
   int logged = 0;
 
   void report(const char *when) {
-    if (samples > 0) {
-      log::info("Prediction check ({}): {} steps compared, mean error {:.2f}, "
-                "max {:.2f} at x={:.0f}, over 1 unit: {}, over 5 units: {}",
-                when, samples, sumError / static_cast<double>(samples),
-                maxError, maxErrorX, over1, over5);
+    if (realSteps > 0) {
+      log::info("Prediction check ({}): {} physics steps, {} predicted, {} "
+                "skipped because of a click",
+                when, realSteps, recorded, skippedInput);
+      for (size_t i = 0; i < modes.size(); ++i) {
+        const auto &m = modes[i];
+        if (m.samples > 0) {
+          log::info("Prediction check   {}: {} compared, mean error {:.3f}, "
+                    "max {:.2f} at x={:.0f}, over 0.5 unit: {}, over 2 "
+                    "units: {}",
+                    kModes[i], m.samples,
+                    m.sumError / static_cast<double>(m.samples), m.maxError,
+                    m.maxErrorX, m.overHalf, m.over2);
+        }
+      }
     }
     *this = PredictionCheckStats();
   }
@@ -540,7 +560,10 @@ struct StreakHead {
 static void shiftStreakHead(CCMotionStreak *streak, const CCPoint &shift,
                             StreakHead &out) {
   out.streak = nullptr;
-  if (!streak || !streak->isVisible() || streak->m_uNuPoints == 0 ||
+  // m_bStroke is off once the trail has let go of the player (a cube that
+  // landed, a mode change): what is left only fades out where it is.
+  if (!streak || !streak->isVisible() || !streak->m_bStroke ||
+      streak->m_uNuPoints == 0 ||
       !streak->m_pVertices || streak->m_uNuPoints > streak->m_uMaxPoints) {
     return;
   }
@@ -564,29 +587,44 @@ static void restoreStreakHead(StreakHead &head) {
   head.streak = nullptr;
 }
 
-static const char *gameModeName(PlayerObject *p) {
-  if (p->m_isShip) return "ship";
-  if (p->m_isBird) return "ufo";
-  if (p->m_isBall) return "ball";
-  if (p->m_isDart) return "wave";
-  if (p->m_isRobot) return "robot";
-  if (p->m_isSpider) return "spider";
-  if (p->m_isSwing) return "swing";
-  return "cube";
+static size_t gameModeIndex(PlayerObject *p) {
+  if (p->m_isShip) return 1;
+  if (p->m_isBall) return 2;
+  if (p->m_isBird) return 3;
+  if (p->m_isDart) return 4;
+  if (p->m_isRobot) return 5;
+  if (p->m_isSpider) return 6;
+  if (p->m_isSwing) return 7;
+  return 0;
+}
+
+static bool isHoldingJump(PlayerObject *p) {
+  constexpr int kJump = static_cast<int>(PlayerButton::Jump);
+  return p->m_holdingButtons.count(kJump) && p->m_holdingButtons.at(kJump);
 }
 
 // Called at the start of each real physics step: the previous step is
 // complete, collisions included.
 static void checkPrediction(PlayerObject *real, PlayerState &state) {
+  if (!g_predictionCheck) {
+    return;
+  }
+  auto &s = g_checkStats;
+  s.realSteps++;
   uint64_t step = state.realSteps;
-  if (!g_predictionCheck || step == 0) {
+  if (step == 0) {
     return;
   }
   auto &slot = state.predicted[step % state.predicted.size()];
-  if (slot.step != step || slot.epoch != state.inputEpoch) {
+  if (slot.step != step) {
     return;
   }
   slot.step = 0;
+  // a click the prediction could not know about changed the path
+  if (slot.epoch != state.inputEpoch || slot.holding != isHoldingJump(real)) {
+    s.skippedInput++;
+    return;
+  }
   CCPoint pos = real->getPosition();
   double dx = static_cast<double>(pos.x) - slot.pos.x;
   double dy = static_cast<double>(pos.y) - slot.pos.y;
@@ -594,24 +632,27 @@ static void checkPrediction(PlayerObject *real, PlayerState &state) {
   if (!std::isfinite(error)) {
     return;
   }
-  auto &s = g_checkStats;
-  s.samples++;
-  s.sumError += error;
-  if (error > s.maxError) {
-    s.maxError = error;
-    s.maxErrorX = pos.x;
+  size_t modeIndex = gameModeIndex(real);
+  auto &m = s.modes[modeIndex];
+  m.samples++;
+  m.sumError += error;
+  if (error > m.maxError) {
+    m.maxError = error;
+    m.maxErrorX = pos.x;
   }
-  if (error > 1.0) s.over1++;
-  if (error > 5.0) s.over5++;
-  if (error > 2.0 && s.logged < 40) {
+  if (error > 0.5) m.overHalf++;
+  if (error > 2.0) m.over2++;
+  if (error > 0.5 && s.logged < 40) {
     s.logged++;
     log::info("Prediction check: x={:.1f} y={:.1f} error={:.2f} (dx {:.2f}, "
               "dy {:.2f}) {} steps ahead, mode={} mini={} slope={} "
-              "upsideDown={} speed={:.2f} dashing={} sideways={}",
-              pos.x, pos.y, error, dx, dy, slot.ahead, gameModeName(real),
-              real->m_vehicleSize != 1.0f, real->m_isOnSlope || real->m_wasOnSlope,
-              real->m_isUpsideDown, real->m_playerSpeed, real->m_isDashing,
-              real->m_isSideways);
+              "upsideDown={} speed={:.2f} dashing={} sideways={} holding={}",
+              pos.x, pos.y, error, dx, dy, slot.ahead,
+              PredictionCheckStats::kModes[modeIndex],
+              real->m_vehicleSize != 1.0f,
+              real->m_isOnSlope || real->m_wasOnSlope, real->m_isUpsideDown,
+              real->m_playerSpeed, real->m_isDashing, real->m_isSideways,
+              slot.holding);
   }
 }
 
@@ -1436,13 +1477,6 @@ class $modify(MyBGL, GJBaseGameLayer) {
     m_fields->p1.steps = 0;
     m_fields->p2.steps = 0;
 
-    // prediction check: clicks GD is about to process change the path, so
-    // predictions made before them are not compared (only reads the queue)
-    if (!m_queuedButtons.empty()) {
-      m_fields->p1.inputEpoch++;
-      m_fields->p2.inputEpoch++;
-    }
-
     GJBaseGameLayer::update(dt);
 
     for (int i = 0; i < 2; ++i) {
@@ -1810,6 +1844,8 @@ class $modify(MyBGL, GJBaseGameLayer) {
             slot.step = step;
             slot.epoch = state.inputEpoch;
             slot.ahead = recordedSteps;
+            slot.holding = isHoldingJump(player);
+            g_checkStats.recorded++;
             slot.pos = player->getPosition();
           };
 
@@ -2411,6 +2447,11 @@ class $modify(MyPlayer, PlayerObject) {
       // the previous physics step is complete here: compare it with what
       // the prediction drew for it (reads only)
       checkPrediction(this, *state);
+      // Click Between Frames splits a step at a click: the step count no
+      // longer lines up with the predictions made before it
+      if (std::fabs(dt - 0.25f) > 1e-4f) {
+        state->inputEpoch++;
+      }
     }
 
     PlayerObject::update(dt);
@@ -2474,6 +2515,7 @@ class $modify(MyPlayLayer, PlayLayer) {
   }
 
   void resetExtrapolation() {
+    g_checkStats.report("attempt ended");
     auto myGL = static_cast<MyBGL *>(static_cast<GJBaseGameLayer *>(this));
     if (myGL) {
       myGL->m_fields->p1 = PlayerState();
