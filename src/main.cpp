@@ -43,8 +43,6 @@ static constexpr double kMaxFallbackInterval = 1.0 / 30.0;
 static constexpr double kMaxCameraSpeed = 6000.0; // units per update-second
 static constexpr double kCameraSlack = 5.0;       // units
 static constexpr double kPhysicsTps = 240.0;
-// How long hazards are ignored after a wrong hazard stop (0.25 s).
-static constexpr uint64_t kIgnoreHazardSteps = 60;
 
 $on_mod(Loaded) {
   g_softToggle = Mod::get()->getSettingValue<bool>("soft-toggle");
@@ -470,7 +468,13 @@ struct PlayerState {
   int steps = 0;
   double prog = 0;
   double tickTime = 0;
-  bool isDead = false;
+  // the last prediction ran into a hazard or a wall (prediction check only)
+  bool hitAhead = false;
+
+  // Where the predicted wave changed direction, as offsets from the real
+  // position: the drawn trail turns there instead of cutting the corner.
+  std::array<CCPoint, 8> turns{};
+  int turnCount = 0;
 
   // icon angular velocity over the last frame's physics steps, degrees per
   // update-delta second (used for visual rotation extrapolation only)
@@ -503,13 +507,6 @@ struct PlayerState {
   uint64_t realSteps = 0;
   uint32_t inputEpoch = 0;
   std::array<PredictedStep, 64> predicted{};
-
-  // Hazard stop: the physics step the prediction said the player dies in. If
-  // the real player gets past it alive (noclip, or a hit only the prediction
-  // saw), stopping there was wrong and only took the lead away, so hazards
-  // are ignored for a while.
-  uint64_t stopStep = 0;
-  uint64_t ignoreHazardsUntil = 0;
 };
 
 // Prediction check: how far the drawn prediction was from where GD really
@@ -565,7 +562,7 @@ struct LeadCheck {
   bool hasLast = false;
   CCPoint lastIcon = {0, 0};
   CCPoint lastCam = {0, 0};
-  uint64_t frames = 0, hazardStops = 0, falseStops = 0, cameraOff = 0;
+  uint64_t frames = 0, hitsAhead = 0, cameraOff = 0;
   double lead = 0, iconX = 0, iconY = 0, camX = 0, camY = 0;
   double time = 0, realIconX = 0, realIconY = 0, realCamX = 0, realCamY = 0;
 
@@ -574,12 +571,12 @@ struct LeadCheck {
       logged++;
       log::info("Lead check x={:.0f}: {} frames, lead {:.2f} ms | icon speed "
                 "x {:.0f} (real {:.0f}), y {:.0f} (real {:.0f}) | camera x "
-                "{:.0f} (real {:.0f}), y {:.0f} (real {:.0f}) | hazard stops "
-                "{} (wrong {}), camera not moved {}",
+                "{:.0f} (real {:.0f}), y {:.0f} (real {:.0f}) | hits "
+                "ahead {}, camera not moved {}",
                 index * kStretch, frames, 1000.0 * lead / frames, iconX / lead,
                 realIconX / time, iconY / lead, realIconY / time, camX / lead,
-                realCamX / time, camY / lead, realCamY / time, hazardStops,
-                falseStops, cameraOff);
+                realCamX / time, camY / lead, realCamY / time, hitsAhead,
+                cameraOff);
     }
     int keepLogged = logged;
     int keepIndex = index;
@@ -600,7 +597,7 @@ struct LeadCheck {
   }
 
   void addFrame(CCPoint icon, CCPoint drawnIcon, CCPoint cam, CCPoint drawnCam,
-                double advance, double frameDt, bool stopped, bool camMoved) {
+                double advance, double frameDt, bool hitAhead, bool camMoved) {
     int now = static_cast<int>(std::floor(icon.x / kStretch));
     if (now != index) {
       flush();
@@ -622,7 +619,7 @@ struct LeadCheck {
     iconY += std::fabs(drawnIcon.y - icon.y);
     camX += std::fabs(drawnCam.x - cam.x);
     camY += std::fabs(drawnCam.y - cam.y);
-    if (stopped) hazardStops++;
+    if (hitAhead) hitsAhead++;
     if (!camMoved) cameraOff++;
   }
 };
@@ -1901,16 +1898,20 @@ class $modify(MyBGL, GJBaseGameLayer) {
 
           double currentTime = state.lastTime;
           double targetTime = state.lastTime + dtSeconds;
-          state.isDead = false;
-          // A prediction that hits a hazard stops there: the icon is drawn
-          // where GD will kill it, not inside the spike. If the very first
-          // step already dies, the real player sits in a hazard without dying
-          // (noclip, or it dies on GD's next step anyway): then deaths are
-          // ignored for this prediction, as before.
+          // A hit in the prediction never shortens it. It cannot know the next
+          // click, so in a tight wave it runs into a wall nearly every frame,
+          // and stopping there took most of the lead away.
+          state.hitAhead = false;
           m_fields->m_fakeHitHazard = false;
-          int stepsRun = 0;
-          bool ignoreHazards = state.realSteps < state.ignoreHazardsUntil;
-          bool ignoredByHistory = ignoreHazards;
+
+          // direction the wave was really moving in, then after each step
+          state.turnCount = 0;
+          CCPoint turnOrigin = player->m_position;
+          auto verticalSign = [](float dy) {
+            return dy > 0.01f ? 1 : (dy < -0.01f ? -1 : 0);
+          };
+          int waveSign =
+              verticalSign(player->getPosition().y - state.lastPos.y);
 
           // Prediction check: only whole steps of a prediction no click has
           // changed yet line up one to one with GD's own steps (at time warp
@@ -1995,26 +1996,28 @@ class $modify(MyBGL, GJBaseGameLayer) {
           auto updatePlayerSubstepped = [&](double dtFrames) {
             constexpr double kStepFrames = 0.25;
             double remaining = dtFrames;
-            while (remaining > 1e-9 && !state.isDead) {
+            while (remaining > 1e-9) {
               double chunk = std::min(remaining, kStepFrames);
+              CCPoint stepStart = player->m_position;
+              bool wasWave = player->m_isDart;
               updatePlayerStep(chunk);
+              if (wasWave && player->m_isDart && !player->m_isSideways) {
+                CCPoint moved = player->m_position - stepStart;
+                int sign = verticalSign(moved.y);
+                // a jump this far is a teleport, not a turn
+                if (sign != waveSign && std::fabs(moved.y) < 30.f &&
+                    std::fabs(moved.x) < 30.f &&
+                    state.turnCount < static_cast<int>(state.turns.size())) {
+                  state.turns[state.turnCount++] = stepStart - turnOrigin;
+                }
+                waveSign = sign;
+              }
               remaining -= chunk;
               if (m_fields->m_fakeHitHazard) {
                 m_fields->m_fakeHitHazard = false;
-                if (ignoredByHistory) {
-                  state.ignoreHazardsUntil =
-                      state.realSteps + kIgnoreHazardSteps;
-                } else if (stepsRun == 0) {
-                  ignoreHazards = true;
-                } else if (!ignoreHazards) {
-                  state.isDead = true;
-                  if (state.stopStep == 0) {
-                    state.stopStep = state.realSteps + stepsRun + 1;
-                  }
-                }
+                state.hitAhead = true;
               }
-              stepsRun++;
-              if (recordCheck && chunk == kStepFrames && !state.isDead) {
+              if (recordCheck && chunk == kStepFrames) {
                 recordStep();
               } else {
                 recordCheck = false;
@@ -2023,9 +2026,6 @@ class $modify(MyBGL, GJBaseGameLayer) {
           };
 
           for (const auto &cmd : sortedClicks) {
-            if (state.isDead) {
-              break;
-            }
             if (cmd.m_timestamp >= currentTime && cmd.m_timestamp < targetTime) {
               double dt = (cmd.m_timestamp - currentTime) * timeScale;
               double dtFrames = dt * 60.0;
@@ -2046,7 +2046,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
             }
           }
 
-          if (targetTime > currentTime && !state.isDead) {
+          if (targetTime > currentTime) {
             double dt = (targetTime - currentTime) * timeScale;
             double dtFrames = dt * 60.0;
 
@@ -2072,6 +2072,8 @@ class $modify(MyBGL, GJBaseGameLayer) {
     CCPoint origP2TrailEnd = {0, 0};
     bool trailMovedP1 = false;
     bool trailMovedP2 = false;
+    int trailTurnsP1 = 0; // points added for the draw, taken off after it
+    int trailTurnsP2 = 0;
     // icon trail and ship fire of P1, then of P2
     StreakHead streakHeads[4];
 
@@ -2154,9 +2156,9 @@ class $modify(MyBGL, GJBaseGameLayer) {
       // the player at each physics step, and its scheduled rebuild ran before
       // this draw. Without this the icon is drawn ahead of the trail's end,
       // by a gap that changes every frame. The live end moves by the same
-      // amount as the icon and the trail's drawing is rebuilt; both are put
-      // back after the draw. Only the trail's drawing changes: its points
-      // and the player's state are untouched.
+      // amount as the icon, with a point wherever the predicted path turns on
+      // the way, and the trail's drawing is rebuilt; all of it is put back
+      // after the draw. The player's state is untouched.
       HardStreak *trail = real->m_waveTrail;
       if (real->m_isDart && trail && trail->m_drawStreak &&
           trail->m_pointArray && trail->m_pointArray->count() > 0) {
@@ -2165,6 +2167,12 @@ class $modify(MyBGL, GJBaseGameLayer) {
             (shift.x != 0.f || shift.y != 0.f)) {
           CCPoint &origEnd = isP2 ? origP2TrailEnd : origP1TrailEnd;
           origEnd = trail->m_currentPoint;
+          bool held = fakePos.y == origPos.y; // sliding: drawn straight
+          int turns = held ? 0 : state.turnCount;
+          for (int i = 0; i < turns; ++i) {
+            trail->addPoint(origEnd + state.turns[i]);
+          }
+          (isP2 ? trailTurnsP2 : trailTurnsP1) = turns;
           trail->m_currentPoint = origEnd + shift;
           trail->updateStroke(0.f);
           (isP2 ? trailMovedP2 : trailMovedP1) = true;
@@ -2186,8 +2194,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
       // CCSprite::setRotation skips GameObject / PlayerObject::setRotation, so
       // the oriented hitbox is untouched.
       double units = (tCurrentClamped - state.lastTime) * timeScale;
-      // an icon stopped at a hazard does not keep spinning either
-      double lead = state.isDead ? 0.0 : rotationLead(real, fake, state, units);
+      double lead = rotationLead(real, fake, state, units);
       if (lead != 0.0) {
         float &origRotX = isP2 ? origP2RotX : origP1RotX;
         float &origRotY = isP2 ? origP2RotY : origP1RotY;
@@ -2338,7 +2345,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
           cameraExtrapolated ? camState.cameraPosition : drawnCam;
       g_leadCheck.addFrame(origP1, m_player1->getPosition(), realCam, drawnCam,
                            renderAdvanceSeconds(), m_fields->m_frameDt,
-                           m_fields->p1.isDead, cameraExtrapolated);
+                           m_fields->p1.hitAhead, cameraExtrapolated);
     }
 
     hideFakePlayers();
@@ -2369,10 +2376,16 @@ class $modify(MyBGL, GJBaseGameLayer) {
       restoreStreakHead(head);
     }
     if (trailMovedP1 && m_player1 && m_player1->m_waveTrail) {
+      for (int i = 0; i < trailTurnsP1; ++i) {
+        m_player1->m_waveTrail->m_pointArray->removeLastObject();
+      }
       m_player1->m_waveTrail->m_currentPoint = origP1TrailEnd;
       m_player1->m_waveTrail->updateStroke(0.f);
     }
     if (trailMovedP2 && m_player2 && m_player2->m_waveTrail) {
+      for (int i = 0; i < trailTurnsP2; ++i) {
+        m_player2->m_waveTrail->m_pointArray->removeLastObject();
+      }
       m_player2->m_waveTrail->m_currentPoint = origP2TrailEnd;
       m_player2->m_waveTrail->updateStroke(0.f);
     }
@@ -2545,13 +2558,6 @@ class $modify(MyPlayer, PlayerObject) {
       state->prevStepDt = state->stepDt;
       state->stepRot = rotBefore;
       state->stepDt = dt;
-      if (state->stopStep != 0 && state->realSteps > state->stopStep) {
-        if (!m_isDead) {
-          state->ignoreHazardsUntil = state->realSteps + kIgnoreHazardSteps;
-          g_leadCheck.falseStops++;
-        }
-        state->stopStep = 0;
-      }
       // the previous physics step is complete here: compare it with what
       // the prediction drew for it (reads only)
       checkPrediction(this, *state);

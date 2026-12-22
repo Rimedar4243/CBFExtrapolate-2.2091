@@ -1,6 +1,7 @@
 # 2.5.9
+- Extrapolation keeps its full lead in every game mode: a prediction that runs into a wall or a hazard is no longer cut short. It cannot know the next click, so fast and mini waves in tight spaces lost most of their lead, and on screens with a lower refresh rate (phones above all) nearly all of it. The icon can be drawn inside a hazard for a moment right before a death, as before 2.5.7
+- The drawn wave trail turns where the predicted path turns instead of cutting the corner
 - Icon trail fixed: once the trail lets go of the icon (after landing or a mode change), what is left of it fades out in place again instead of moving with the drawn icon
-- Hazard stop corrected: when the prediction stops at a hazard the player then gets past alive, hazards are ignored for a moment, so the extrapolation no longer shrinks there
 
 # 2.5.8
 - D block extrapolation updated: a wave touching a D block is now extrapolated vertically too, and its drawn height is held only while it really slides along a surface
