@@ -19,13 +19,12 @@ jobs:
           os: windows-latest
           target: Win64
 
-        # Intel runners: the Apple-silicon ones kept these jobs queued
         - name: macOS
-          os: macos-15-intel
+          os: macos-latest
           target: MacOS
 
         - name: iOS
-          os: macos-15-intel
+          os: macos-latest
           target: iOS
 
         - name: Android32
