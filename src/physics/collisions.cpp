@@ -484,10 +484,11 @@ void triggerObject(EffectGameObject *object, GJBaseGameLayer *pl,
         rotateObj->m_dontSlide);
     break;
   }
-  case 3022: {
-    phys::teleportPlayer(pl, (TeleportPortalObject *)object, player);
+  case 3022:
+    // A teleport trigger is not predicted: GD decides later whether it fires,
+    // and a wrong guess would draw the icon far away for a moment. Without it
+    // the icon follows one physics step later. (Portals and orbs are.)
     break;
-  }
   // case 901: {
   //     // geode::log::info("Triggering move command for object ID 901");
   //     pl->triggerMoveCommand(object);
