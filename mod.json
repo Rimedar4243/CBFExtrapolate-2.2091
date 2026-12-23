@@ -51,6 +51,12 @@
 				"input": true
 			}
 		},
+		"smooth-clicks": {
+			"name": "Smooth Clicks",
+			"description": "After a click the drawn icon moves over to its new path within a few milliseconds instead of all at once. Softer at high speed and on 60 to 120 Hz screens, but the icon shows a click a little less directly. Only the drawing changes, never the click or the physics.",
+			"type": "bool",
+			"default": false
+		},
 		"check-updates": {
 			"name": "Check for Updates",
 			"description": "Asks GitHub once per game start whether a newer release of this fork exists and offers to install it from the main menu. Nothing is installed without your click.",

@@ -4,8 +4,9 @@
 - The predicted camera is now stepped the same way the game does it, which keeps it exact at lower refresh rates
 - Objects moved by triggers are now drawn ahead together with the camera. Before, objects that travel with the player stayed behind and jittered on screen
 - Objects moved or turned by rotate, follow and scale triggers are drawn ahead too, and so is the size of the ones that grow or shrink, so they no longer move in uneven steps next to the rest of the level
-- Platformer levels are extrapolated too: the icon, the camera and moving objects are drawn ahead, and the icon stops at walls, floors and ceilings. Only the drawing moves
-- The end of a slope is predicted correctly: the icon is no longer drawn too low for a moment where the game sets it on the next block
+- New setting: Smooth Clicks (off by default). After a click the drawn icon moves over to its new path within a few milliseconds instead of all at once
+- Platformer levels are extrapolated too: the icon, the camera and moving objects are drawn ahead, and the icon stops at walls, floors, ceilings, slopes and turned blocks. Only the drawing moves
+- The end of a slope and the edge of a block are predicted correctly: the icon is no longer drawn too low for a moment where the game sets it on the block
 - Teleport triggers are no longer predicted: the icon could be drawn far away for a moment where the game did not teleport it. Teleport portals and orbs still are
 - Moving objects keep the right lead while the level runs in slow motion
 - Spider orbs: the icon is no longer drawn too high right after the teleport

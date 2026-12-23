@@ -35,6 +35,7 @@ static bool g_extrapolating = false;
 static bool g_predictionCheck = false;
 // The "extrapolation-amount" setting: 1 is the automatic lead.
 static double g_leadScale = 1.0;
+static bool g_smoothClicks = false; // the "smooth-clicks" setting
 
 static void setLeadScale(int64_t percent) {
   g_leadScale =
@@ -71,6 +72,9 @@ $on_mod(Loaded) {
   setLeadScale(Mod::get()->getSettingValue<int64_t>("extrapolation-amount"));
   (void)listenForSettingChanges<int64_t>(
       "extrapolation-amount", [](int64_t value) { setLeadScale(value); });
+  g_smoothClicks = Mod::get()->getSettingValue<bool>("smooth-clicks");
+  (void)listenForSettingChanges<bool>(
+      "smooth-clicks", [](bool value) { g_smoothClicks = value; });
   // The prediction check is a debug tool with no setting in public builds.
   // It is turned on by a file named "prediction-check" in the mod's save
   // folder (kept across updates), or by the setting of a private build's
@@ -509,7 +513,67 @@ static void extrapolateReleaseButton(PlayerObject *player,
   player->releaseButton(button);
 }
 
+// The "Smooth Clicks" setting. A click changes the path the icon is already
+// drawn ahead on, so the icon moves over to the new path at once. With this it
+// goes half of the way at once and the rest within a few milliseconds. Only an
+// offset for the draw.
+struct ClickSmoother {
+  static constexpr double kSeconds = 0.008;
+  static constexpr float kMaxJump = 20.f; // further is a teleport
+
+  bool known = false;
+  bool holding = false;     // the button at the end of the last prediction
+  double clock = 0.0;       // the drawn clock of the last frame
+  CCPoint pos = {0, 0};     // where that prediction ended,
+  CCPoint speed = {0, 0};   // and how fast it went there, per second
+  CCPoint from = {0, 0};    // the offset right after the last click
+  double age = 0.0, length = 0.0;
+
+  CCPoint offset() const {
+    if (!(age < length)) {
+      return CCPoint(0.f, 0.f);
+    }
+    return from * static_cast<float>(1.0 - age / length);
+  }
+
+  // Once per frame, with where the icon belongs in it. Returns how far from
+  // there it is drawn.
+  CCPoint next(CCPoint nowPos, CCPoint nowSpeed, bool nowHolding,
+               double nowClock, double lead) {
+    double passed = nowClock - clock;
+    bool usable = known && passed >= 0.0 && passed < 0.1;
+    if (usable) {
+      age += passed;
+      if (nowHolding != holding) {
+        CCPoint jump = pos + speed * static_cast<float>(passed) - nowPos;
+        CCPoint left = offset();
+        float size = std::hypot(jump.x, jump.y);
+        if (std::isfinite(size) && size < kMaxJump) {
+          from = left + jump * 0.5f;
+          age = 0.0;
+          length = std::max(kSeconds, 2.0 * passed);
+        } else {
+          length = 0.0;
+        }
+      }
+    } else {
+      length = 0.0;
+    }
+    // nothing is drawn ahead: nothing was corrected either
+    if (!(lead > 0.0)) {
+      length = 0.0;
+    }
+    known = std::isfinite(nowSpeed.x) && std::isfinite(nowSpeed.y);
+    holding = nowHolding;
+    clock = nowClock;
+    pos = nowPos;
+    speed = nowSpeed;
+    return offset();
+  }
+};
+
 struct PlayerState {
+  ClickSmoother smoother;
   CCPoint lastPos = {0, 0};
   CCPoint lastVel = {0, 0};
   CCPoint prevVel = {0, 0};
@@ -571,6 +635,7 @@ struct PlayerState {
     uint64_t step = 0;
     uint32_t epoch = 0;
     int ahead = 0; // how many steps ahead it was predicted
+    float drawn = 1.f; // how much of the step the prediction covered
     bool holding = false;
     CCPoint pos = {0, 0};
   };
@@ -1677,9 +1742,9 @@ static void checkPrediction(PlayerObject *real, PlayerState &state) {
   if (error > 0.5 && s.logged < 40) {
     s.logged++;
     log::info("Prediction check: x={:.1f} y={:.1f} error={:.2f} (dx {:.2f}, "
-              "dy {:.2f}) {} steps ahead, mode={} mini={} slope={} "
+              "dy {:.2f}) {} steps ahead, {:.0f}% of it, mode={} mini={} slope={} "
               "upsideDown={} speed={:.2f} dashing={} sideways={} holding={}",
-              pos.x, pos.y, error, dx, dy, slot.ahead,
+              pos.x, pos.y, error, dx, dy, slot.ahead, 100.f * slot.drawn,
               PredictionCheckStats::kModes[modeIndex],
               real->m_vehicleSize != 1.0f,
               real->m_isOnSlope || real->m_wasOnSlope, real->m_isUpsideDown,
@@ -2363,6 +2428,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
     double m_frameDt = 0.0;
     FramePacer m_pacer;
     ObjectMotion m_objectMotion;
+    std::vector<GameObject *> m_nearSlopes; // platformer, see stopAtSlope()
 
     // Buffers the draw reuses every frame, so their memory is allocated once
     // per level instead of once per frame.
@@ -2440,6 +2506,9 @@ class $modify(MyBGL, GJBaseGameLayer) {
                                   m_fields->m_enableSolidCollisions);
     } else {
       GJBaseGameLayer::collisionCheckObjects(player, objects, length, dt);
+      if (player && !g_extrapolating && player->m_isPlatformer) {
+        noteSlopes(player, objects, length);
+      }
     }
   }
 
@@ -2579,6 +2648,87 @@ class $modify(MyBGL, GJBaseGameLayer) {
            (m_player2 && m_player2->m_isPlatformer);
   }
 
+  // The same for a slope: the icon is lifted (or pushed down, below a ceiling)
+  // onto it instead of going on into it.
+  CCPoint stopAtSlope(PlayerObject *player, GameObject *slope, CCPoint at,
+                      CCPoint shift, float half, double steps) {
+    if (slope->m_isGroupDisabled || slope->m_isDisabled ||
+        slope->m_isNoTouch) {
+      return shift;
+    }
+    // GD's directions of a slope whose surface is at the bottom
+    int direction = slope->m_slopeDirection;
+    bool ceiling = direction == 1 || direction == 3 || direction == 5 ||
+                   direction == 6;
+    if (slope->m_isPassable && ceiling != player->m_isUpsideDown) {
+      return shift; // one-way: only stops a fall
+    }
+    CCRect rect = slope->getObjectRect();
+    float width = rect.getMaxX() - rect.getMinX();
+    float height = rect.getMaxY() - rect.getMinY();
+    CCPoint slopeStep;
+    if (!(width > 1.f) || !(height > 1.f) ||
+        !m_fields->m_objectMotion.stepOf(this, slope, slopeStep)) {
+      return shift;
+    }
+    float rise = height / width;
+    float base = rect.getMinY();
+    if (!slope->m_slopeUphill) {
+      rise = -rise;
+      base = rect.getMaxY();
+    }
+    float side = ceiling ? -1.f : 1.f;
+    float stretch = std::sqrt(1.f + rise * rise);
+    // from the surface to the middle of the icon
+    auto distance = [&](CCPoint point) {
+      float surface = base + (point.x - rect.getMinX()) * rise;
+      return side * (point.y - surface) / stretch;
+    };
+    CCPoint target =
+        at + shift - slopeStep * static_cast<float>(steps); // seen from it
+    float touches = target.x + side * rise / stretch * half;
+    if (touches < rect.getMinX() || touches > rect.getMaxX()) {
+      return shift;
+    }
+    float now = distance(at);
+    if (now < half - 4.f) {
+      return shift; // inside it or on its other side
+    }
+    // an icon already on it keeps the distance GD gave it
+    float missing = std::min(now, half) - distance(target);
+    if (missing > 0.f && missing < 15.f) {
+      shift.y += side * missing * stretch;
+    }
+    return shift;
+  }
+
+  // Notes the slopes around the player for stopAtSlope(). GD's own list of
+  // nearby blocks has only the solid ones.
+  void noteSlopes(PlayerObject *player, std::vector<GameObject *> *objects,
+                  int length) {
+    if (!objects) {
+      return;
+    }
+    constexpr size_t kMost = 64;
+    auto &slopes = m_fields->m_nearSlopes;
+    CCPoint at = player->getPosition();
+    size_t count = std::min(objects->size(),
+                            static_cast<size_t>(std::max(length, 0)));
+    for (size_t i = 0; i < count && slopes.size() < kMost; ++i) {
+      GameObject *object = (*objects)[i];
+      if (!object || object->m_objectType != GameObjectType::Slope ||
+          object->m_slopeIsHazard) {
+        continue;
+      }
+      CCRect rect = object->getObjectRect();
+      constexpr float kReach = 60.f;
+      if (rect.getMinX() < at.x + kReach && rect.getMaxX() > at.x - kReach &&
+          rect.getMinY() < at.y + kReach && rect.getMaxY() > at.y - kReach) {
+        slopes.push_back(object);
+      }
+    }
+  }
+
   // Platformer levels: how much of `shift` the icon can go before it would be
   // inside a solid block, `steps` physics steps from now. Looks only at the
   // blocks GD itself found around the player in its last step, and changes
@@ -2598,10 +2748,10 @@ class $modify(MyBGL, GJBaseGameLayer) {
           (object->m_objectType != GameObjectType::Solid &&
            object->m_objectType != GameObjectType::Breakable) ||
           object->m_isGroupDisabled || object->m_isDisabled ||
-          object->m_isNoTouch || object->m_objectRadius > 0.f ||
-          object->m_shouldUseOuterOb) {
+          object->m_isNoTouch || object->m_objectRadius > 0.f) {
         continue;
       }
+      // (GD uses this upright box for a turned block as well)
       CCRect rect = object->getObjectRect();
       if (rect.getMinX() > right + reach || rect.getMaxX() < left - reach ||
           rect.getMinY() > top + reach || rect.getMaxY() < bottom - reach) {
@@ -2625,7 +2775,12 @@ class $modify(MyBGL, GJBaseGameLayer) {
         seen.y = std::max(seen.y, std::min(0.f, rect.getMaxY() - bottom));
       } else if (above && stopsUp && top - kSlack <= rect.getMinY()) {
         seen.y = std::min(seen.y, std::max(0.f, rect.getMinY() - top));
-      } else if (beside && !object->m_isPassable) {
+      } else if (beside && !object->m_isPassable &&
+                 !(player->m_isOnSlope &&
+                   (player->m_isUpsideDown ? top - rect.getMinY()
+                                           : rect.getMaxY() - bottom) <
+                       10.f * player->m_vehicleSize)) {
+        // (from a slope the icon goes up onto the block at its end)
         if (left + kSlack >= rect.getMaxX()) {
           seen.x = std::max(seen.x, std::min(0.f, rect.getMaxX() - left));
         } else if (right - kSlack <= rect.getMinX()) {
@@ -2633,6 +2788,9 @@ class $modify(MyBGL, GJBaseGameLayer) {
         }
       }
       shift = seen + block;
+    }
+    for (GameObject *slope : m_fields->m_nearSlopes) {
+      shift = stopAtSlope(player, slope, at, shift, half, steps);
     }
     constexpr float kGround = 90.f;
     if (bottom + kSlack >= kGround) {
@@ -2647,6 +2805,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
     if (!g_softToggle && m_player1) {
       m_fields->m_objectMotion.beginStep(m_player1->getPosition(),
                                          m_gameState.m_cameraPosition);
+      m_fields->m_nearSlopes.clear();
       if (inPlatformer()) {
         auto noteStart = [](PlayerObject *player, PlayerState &state) {
           if (player) {
@@ -3125,6 +3284,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
             slot.step = step;
             slot.epoch = state.inputEpoch;
             slot.ahead = recordedSteps;
+            slot.drawn = static_cast<float>(fraction);
             slot.holding = isHoldingJump(player);
             g_checkStats.recorded++;
             // above 240 fps the lead is always a bit short of a whole step
@@ -3172,9 +3332,11 @@ class $modify(MyBGL, GJBaseGameLayer) {
             this->checkCollisions(player, delta, true);
             phys::checkSpawnObjects(this, player);
             m_fields->m_teleportYOffset += phys::teleported.y;
-            // (at the end of a slope GD really sets the icon on the block)
-            if (!player->m_isOnSlope && !cameFromSlope &&
-                player->m_stateDartSlide <= 0) {
+            // Only when it ran into something deadly: the next click may well
+            // avoid that. Otherwise GD really sets the icon on the block (the
+            // end of a slope, the edge of a block).
+            if (m_fields->m_fakeHitHazard && !player->m_isOnSlope &&
+                !cameFromSlope && player->m_stateDartSlide <= 0) {
               float yAfter = player->getPositionY();
               float pushOutY = yAfter - yBefore - m_fields->m_teleportYOffset;
 
@@ -3415,7 +3577,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
           if (slot.step != step || slot.epoch != state.inputEpoch) {
             g_checkStats.recorded++;
           }
-          slot = {step, state.inputEpoch, 1, isHoldingJump(real),
+          slot = {step, state.inputEpoch, 1, 1.f, isHoldingJump(real),
                   origPos + next};
         }
       };
@@ -3498,6 +3660,26 @@ class $modify(MyBGL, GJBaseGameLayer) {
           state.path[i].pos.y = origPos.y;
           state.path[i].robPos.y = origRob.y;
         }
+      }
+      if (g_smoothClicks && !platformer && !mirroring && !real->m_isLocked) {
+        // the last piece of the prediction: its speed
+        CCPoint speed = {0, 0};
+        if (state.pathCount > 0) {
+          auto &end = state.path[state.pathCount - 1];
+          CCPoint start =
+              state.pathCount > 1 ? state.path[state.pathCount - 2].pos : origPos;
+          CCPoint moved = end.pos - start;
+          if (end.frames > 1e-4 && std::hypot(moved.x, moved.y) < 30.f) {
+            speed = moved * static_cast<float>(60.0 / end.frames);
+          }
+        }
+        CCPoint offset = state.smoother.next(
+            fakePos, speed, isHoldingJump(fake),
+            state.simulated + renderAdvanceSeconds(), renderAdvanceSeconds());
+        fakePos = fakePos + offset;
+        fakeRobPos = fakeRobPos + offset;
+      } else {
+        state.smoother.known = false;
       }
       // CCNode level: moves the drawn icon only, never PlayerObject's own
       // setPosition (which updates the hitbox state)
