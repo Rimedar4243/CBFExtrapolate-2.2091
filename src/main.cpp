@@ -768,11 +768,101 @@ struct ObjectMotion {
     double offset(double x) const { return 2.0 * turn * (center - x); }
   };
 
+  // Groups can hold tens of thousands of objects, nearly all of them off
+  // screen. Only the visible ones matter here, so those are remembered, and
+  // of the others only a part is looked at in each physics step. An object
+  // that comes on screen is found within kParts steps (17 ms).
+  struct Search {
+    static constexpr uint32_t kParts = 4;
+    static constexpr uint32_t kAtLeast = 64;
+    std::vector<uint8_t> listed; // by index: remembered as visible
+    uint32_t next = 0;           // where the search goes on
+
+    static GameObject *at(CCArray *objects, uint32_t index) {
+      return static_cast<GameObject *>(objects->data->arr[index]);
+    }
+
+    static bool onScreen(GameObject *object) {
+      return object && object->isVisible() && object->getParent();
+    }
+
+    void restart(uint32_t count) {
+      listed.assign(count, 0);
+      next = 0;
+    }
+
+    // Looks at `parts` parts of the objects that are not remembered yet.
+    template <class Found>
+    void run(CCArray *objects, uint64_t parts, Found &&found) {
+      auto count = static_cast<uint32_t>(listed.size());
+      if (count == 0) {
+        return;
+      }
+      uint64_t part = std::max(kAtLeast, count / kParts + 1);
+      auto left = static_cast<uint32_t>(std::min<uint64_t>(
+          count, part * std::min<uint64_t>(parts, kParts)));
+      for (; left > 0; --left) {
+        uint32_t index = next;
+        next = next + 1 < count ? next + 1 : 0;
+#if defined(__clang__) || defined(__GNUC__)
+        // most of the time goes into waiting for memory: ask for the parts of
+        // an object that onScreen() reads early (only a hint to the processor)
+        constexpr uint32_t kEarly = 12;
+        if (index + kEarly < count && !listed[index + kEarly]) {
+          auto *early = reinterpret_cast<const char *>(
+              objects->data->arr[index + kEarly]);
+          __builtin_prefetch(early);
+          __builtin_prefetch(early + 0xd8);
+          __builtin_prefetch(early + 0x11e);
+        }
+#endif
+        if (listed[index]) {
+          continue;
+        }
+        GameObject *object = at(objects, index);
+        if (onScreen(object)) {
+          listed[index] = 1;
+          found(index, object);
+        }
+      }
+    }
+  };
+
   struct Group {
     Ref<CCArray> objects;
     uint64_t step = 0;
     double x = 0, y = 0;         // moved in that step
     double prevX = 0, prevY = 0; // and in the one before it
+    Search search;
+    std::vector<uint32_t> visible; // indices, as of `searched`
+    uint64_t searched = 0;         // the step of the last search
+
+    void findVisible(uint64_t now) {
+      uint32_t count = objects->count();
+      uint64_t parts = now - searched;
+      if (searched == 0 || parts >= Search::kParts ||
+          search.listed.size() != count) {
+        search.restart(count);
+        visible.clear();
+        parts = Search::kParts; // look at all of them
+      }
+      if (parts == 0) {
+        return;
+      }
+      size_t kept = 0;
+      for (uint32_t index : visible) {
+        if (Search::onScreen(Search::at(objects, index))) {
+          visible[kept++] = index;
+        } else {
+          search.listed[index] = 0;
+        }
+      }
+      visible.resize(kept);
+      search.run(objects, parts, [this](uint32_t index, GameObject *) {
+        visible.push_back(index);
+      });
+      searched = now;
+    }
   };
   // one axis of something the objects can be locked to
   struct Leader {
@@ -795,9 +885,9 @@ struct ObjectMotion {
   // way, so there each visible object is followed by itself: what the last two
   // steps did to it. Only groups such a trigger works on right now.
   struct Track {
+    uint32_t index = 0; // in its group
     double x = 0, y = 0;
     float angle = 0;
-    bool known = false; // seen in the step before
     bool owner = false; // an object can be in two of these groups
     float moveX = 0, moveY = 0, turn = 0;
     float prevX = 0, prevY = 0, prevTurn = 0;
@@ -806,7 +896,8 @@ struct ObjectMotion {
   };
   struct TrackedGroup {
     Ref<CCArray> objects;
-    std::vector<Track> tracks;
+    Search search;
+    std::vector<Track> tracks; // only the visible ones
     uint64_t step = 0;
   };
 
@@ -914,49 +1005,53 @@ struct ObjectMotion {
     }
     bool continuing = group.step + 1 == step;
     group.step = step;
-    unsigned int count = objects->count();
-    if (group.tracks.size() != count) {
-      group.tracks.assign(count, Track());
+    uint32_t count = objects->count();
+    uint64_t parts = 1;
+    if (!continuing || group.search.listed.size() != count) {
+      group.search.restart(count);
+      group.tracks.clear();
+      parts = Search::kParts; // look at all of them
     }
-    for (unsigned int i = 0; i < count; ++i) {
-      auto object = static_cast<GameObject *>(objects->objectAtIndex(i));
-      Track &track = group.tracks[i];
-      track.owner = false;
-      if (!object || !object->isVisible() || !object->getParent()) {
-        track.known = false;
+    // (GD updates m_scaleX / m_scaleY in every step, the sprite's own scale
+    // only once per frame)
+    auto note = [](Track &track, GameObject *object) {
+      track.x = object->m_positionX;
+      track.y = object->m_positionY;
+      track.angle = object->getRotationX();
+      track.scaleX = object->m_scaleX;
+      track.scaleY = object->m_scaleY;
+    };
+    size_t kept = 0;
+    for (size_t i = 0; i < group.tracks.size(); ++i) {
+      Track track = group.tracks[i];
+      GameObject *object = Search::at(objects, track.index);
+      if (!Search::onScreen(object)) {
+        group.search.listed[track.index] = 0;
         continue;
       }
-      double x = object->m_positionX;
-      double y = object->m_positionY;
-      float angle = object->getRotationX();
-      // (GD updates these in every step, the sprite's own scale only once per
-      // frame)
-      float scaleX = object->m_scaleX;
-      float scaleY = object->m_scaleY;
-      if (track.known && continuing) {
-        track.prevX = track.moveX;
-        track.prevY = track.moveY;
-        track.prevTurn = track.turn;
-        track.moveX = static_cast<float>(x - track.x);
-        track.moveY = static_cast<float>(y - track.y);
-        track.turn = angle - track.angle;
-        track.prevGrowX = track.growX;
-        track.prevGrowY = track.growY;
-        track.growX = scaleX - track.scaleX;
-        track.growY = scaleY - track.scaleY;
-        track.owner = claim(object);
-      } else {
-        // first seen: until the next step it is drawn like before
-        track.moveX = track.moveY = track.turn = 0.f;
-        track.growX = track.growY = 0.f;
-      }
-      track.x = x;
-      track.y = y;
-      track.angle = angle;
-      track.scaleX = scaleX;
-      track.scaleY = scaleY;
-      track.known = true;
+      Track before = track;
+      note(track, object);
+      track.prevX = track.moveX;
+      track.prevY = track.moveY;
+      track.prevTurn = track.turn;
+      track.moveX = static_cast<float>(track.x - before.x);
+      track.moveY = static_cast<float>(track.y - before.y);
+      track.turn = track.angle - before.angle;
+      track.prevGrowX = track.growX;
+      track.prevGrowY = track.growY;
+      track.growX = track.scaleX - before.scaleX;
+      track.growY = track.scaleY - before.scaleY;
+      track.owner = claim(object);
+      group.tracks[kept++] = track;
     }
+    group.tracks.resize(kept);
+    // first seen: until the next step these are drawn like before
+    group.search.run(objects, parts, [&](uint32_t index, GameObject *object) {
+      Track track;
+      track.index = index;
+      note(track, object);
+      group.tracks.push_back(track);
+    });
     tracked.push_back(&group);
   }
 
@@ -1040,15 +1135,13 @@ struct ObjectMotion {
   void shiftTracked(double steps, double xScale) {
     for (auto *group : tracked) {
       CCArray *objects = group->objects;
-      size_t count = std::min<size_t>(objects->count(), group->tracks.size());
-      for (size_t i = 0; i < count; ++i) {
-        const Track &track = group->tracks[i];
-        if (!track.owner) {
+      uint32_t count = objects->count();
+      for (const Track &track : group->tracks) {
+        if (!track.owner || track.index >= count) {
           continue;
         }
-        auto object = static_cast<GameObject *>(
-            objects->objectAtIndex(static_cast<unsigned int>(i)));
-        if (!object || !object->isVisible() || !object->getParent()) {
+        GameObject *object = Search::at(objects, track.index);
+        if (!Search::onScreen(object)) {
           continue;
         }
         double x = ahead(track.moveX, track.prevX, playerX, cameraX, steps);
@@ -1148,9 +1241,10 @@ struct ObjectMotion {
       }
       CCPoint offset = {static_cast<float>(x * xScale), static_cast<float>(y)};
       CCArray *objects = group->objects;
-      for (unsigned int i = 0; i < objects->count(); ++i) {
-        auto object = static_cast<GameObject *>(objects->objectAtIndex(i));
-        if (!object || !object->isVisible() || !object->getParent()) {
+      group->findVisible(step);
+      for (uint32_t index : group->visible) {
+        GameObject *object = Search::at(objects, index);
+        if (!Search::onScreen(object)) {
           continue;
         }
         if (!tracked.empty() && isFollowed(object)) {
@@ -1191,9 +1285,14 @@ struct ObjectCheck {
   size_t most = 0;
   double seconds = 0, longest = 0;
   double stepSeconds = 0, longestStep = 0;
+  uint64_t inGroups = 0, onScreen = 0; // summed over those steps
 
   // a physics step with running rotate, follow or scale triggers
-  void followed(double spent) {
+  void followed(const ObjectMotion &motion, double spent) {
+    for (auto *group : motion.tracked) {
+      inGroups += group->search.listed.size();
+      onScreen += group->tracks.size();
+    }
     steps++;
     stepSeconds += spent;
     longestStep = std::max(longestStep, spent);
@@ -1220,9 +1319,11 @@ struct ObjectCheck {
     }
     if (steps > 0) {
       log::info("Object check: {} steps with rotate / follow triggers, {:.0f} "
-                "us per step (longest {:.0f}), {} sprites turned per frame",
+                "us per step (longest {:.0f}), {} sprites turned per frame, "
+                "{} of {} objects on screen",
                 steps, 1e6 * stepSeconds / steps, 1e6 * longestStep,
-                frames ? turned / frames : 0);
+                frames ? turned / frames : 0, onScreen / steps,
+                inGroups / steps);
     }
     *this = ObjectCheck();
   }
@@ -2573,7 +2674,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
         }
       }
       if (g_predictionCheck && !motion.tracked.empty()) {
-        g_objectCheck.followed(getCurrentTimestamp() - begin);
+        g_objectCheck.followed(motion, getCurrentTimestamp() - begin);
       }
     }
   }
