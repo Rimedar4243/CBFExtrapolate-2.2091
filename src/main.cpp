@@ -11,7 +11,6 @@
 #include <Geode/binding/GameManager.hpp>
 #include <Geode/binding/LevelSettingsObject.hpp>
 #include <Geode/binding/PauseLayer.hpp>
-#include <Geode/binding/PointNode.hpp>
 #ifdef GEODE_IS_WINDOWS
 #include <Geode/modify/CCEGLView.hpp>
 #include <Geode/modify/CCScheduler.hpp>
@@ -3502,11 +3501,6 @@ class $modify(MyBGL, GJBaseGameLayer) {
     bool trailMovedP2 = false;
     int trailTurnsP1 = 0; // points added for the draw, taken off after it
     int trailTurnsP2 = 0;
-    // the trail's last corner, while Smooth Clicks moves it with the icon
-    PointNode *trailCornerP1 = nullptr;
-    PointNode *trailCornerP2 = nullptr;
-    CCPoint origP1Corner = {0, 0};
-    CCPoint origP2Corner = {0, 0};
     // icon trail and ship fire of P1, then of P2
     StreakHead streakHeads[4];
 
@@ -3668,7 +3662,10 @@ class $modify(MyBGL, GJBaseGameLayer) {
         }
       }
       bool held = fakePos.y == origPos.y; // sliding: the trail is straight
-      CCPoint clickOffset = {0, 0};
+      // The trails end where the icon belongs, also while Smooth Clicks draws
+      // it a little off: they would slide sideways with every click, and the
+      // icon covers their end.
+      CCPoint trailPos = fakeRobPos;
       if (g_smoothClicks && !platformer && !mirroring && !real->m_isLocked) {
         // the last piece of the prediction: its speed
         CCPoint speed = {0, 0};
@@ -3681,11 +3678,11 @@ class $modify(MyBGL, GJBaseGameLayer) {
             speed = moved * static_cast<float>(60.0 / end.frames);
           }
         }
-        clickOffset = state.smoother.next(
+        CCPoint offset = state.smoother.next(
             fakePos, speed, isHoldingJump(fake),
             state.simulated + renderAdvanceSeconds(), renderAdvanceSeconds());
-        fakePos = fakePos + clickOffset;
-        fakeRobPos = fakeRobPos + clickOffset;
+        fakePos = fakePos + offset;
+        fakeRobPos = fakeRobPos + offset;
       } else {
         state.smoother.known = false;
       }
@@ -3716,7 +3713,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
       HardStreak *trail = real->m_waveTrail;
       if (!mirroring && real->m_isDart && trail && trail->m_drawStreak &&
           trail->m_pointArray && trail->m_pointArray->count() > 0) {
-        CCPoint shift = fakeRobPos - origRob;
+        CCPoint shift = trailPos - origRob;
         if (std::isfinite(shift.x) && std::isfinite(shift.y) &&
             (shift.x != 0.f || shift.y != 0.f)) {
           CCPoint &origEnd = isP2 ? origP2TrailEnd : origP1TrailEnd;
@@ -3726,17 +3723,6 @@ class $modify(MyBGL, GJBaseGameLayer) {
             trail->addPoint(origEnd + state.turns[i]);
           }
           (isP2 ? trailTurnsP2 : trailTurnsP1) = turns;
-          // The corner of the click moves with the icon: the trail would bend
-          // between the two otherwise.
-          if (clickOffset.x != 0.f || clickOffset.y != 0.f) {
-            auto *corner =
-                static_cast<PointNode *>(trail->m_pointArray->lastObject());
-            if (corner) {
-              (isP2 ? trailCornerP2 : trailCornerP1) = corner;
-              (isP2 ? origP2Corner : origP1Corner) = corner->m_point;
-              corner->m_point = corner->m_point + clickOffset;
-            }
-          }
           trail->m_currentPoint = origEnd + shift;
           trail->updateStroke(0.f);
           (isP2 ? trailMovedP2 : trailMovedP1) = true;
@@ -3746,7 +3732,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
       // the icon trail (every game mode) and the ship / UFO / swing fire
       // (at a mirror portal: below, once the camera is known)
       if (!mirroring) {
-        CCPoint shift = fakeRobPos - origRob;
+        CCPoint shift = trailPos - origRob;
         if (std::isfinite(shift.x) && std::isfinite(shift.y) &&
             (shift.x != 0.f || shift.y != 0.f)) {
           int base = isP2 ? 2 : 0;
@@ -4081,13 +4067,6 @@ class $modify(MyBGL, GJBaseGameLayer) {
     }
     for (auto &head : streakHeads) {
       restoreStreakHead(head);
-    }
-    // (before the added points go: it can be one of them)
-    if (trailCornerP1) {
-      trailCornerP1->m_point = origP1Corner;
-    }
-    if (trailCornerP2) {
-      trailCornerP2->m_point = origP2Corner;
     }
     if (trailMovedP1 && m_player1 && m_player1->m_waveTrail) {
       for (int i = 0; i < trailTurnsP1; ++i) {
