@@ -589,6 +589,11 @@ struct PredictionCheckStats {
   uint64_t realSteps = 0;
   uint64_t recorded = 0;
   uint64_t skippedInput = 0;
+  // Those skipped steps: how far the icon had to be put right because the
+  // click came after it was drawn. No error, but what a fast clicker sees.
+  uint64_t corrections = 0, clicks = 0;
+  double correctionSum = 0.0, correctionMax = 0.0;
+  bool wasHolding = false;
   int logged = 0;
   bool platformer = false;
 
@@ -598,6 +603,12 @@ struct PredictionCheckStats {
                 "skipped because of a click",
                 when, platformer ? ", platformer" : "", realSteps, recorded,
                 skippedInput);
+      if (corrections > 0) {
+        log::info("Click check: {} presses and releases, {} of the drawn steps "
+                  "put right after one, by {:.2f} units on average (max {:.2f})",
+                  clicks, corrections, correctionSum / corrections,
+                  correctionMax);
+      }
       for (size_t i = 0; i < modes.size(); ++i) {
         const auto &m = modes[i];
         if (m.samples > 0) {
@@ -1510,6 +1521,10 @@ static void checkPrediction(PlayerObject *real, PlayerState &state) {
   auto &s = g_checkStats;
   s.realSteps++;
   s.platformer = real->m_isPlatformer;
+  if (isHoldingJump(real) != s.wasHolding) {
+    s.wasHolding = !s.wasHolding;
+    s.clicks++;
+  }
   uint64_t step = state.realSteps;
   if (step == 0) {
     return;
@@ -1522,6 +1537,13 @@ static void checkPrediction(PlayerObject *real, PlayerState &state) {
   // a click the prediction could not know about changed the path
   if (slot.epoch != state.inputEpoch || slot.holding != isHoldingJump(real)) {
     s.skippedInput++;
+    double off = std::hypot(real->getPositionX() - slot.pos.x,
+                            real->getPositionY() - slot.pos.y);
+    if (std::isfinite(off) && off < 30.0) { // not a teleport
+      s.corrections++;
+      s.correctionSum += off;
+      s.correctionMax = std::max(s.correctionMax, off);
+    }
     return;
   }
   CCPoint pos = real->getPosition();
