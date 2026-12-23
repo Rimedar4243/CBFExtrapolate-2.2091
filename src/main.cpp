@@ -35,7 +35,6 @@ static bool g_extrapolating = false;
 static bool g_predictionCheck = false;
 // The "extrapolation-amount" setting: 1 is the automatic lead.
 static double g_leadScale = 1.0;
-static bool g_smoothClicks = false; // the "smooth-clicks" setting
 
 static void setLeadScale(int64_t percent) {
   g_leadScale =
@@ -72,9 +71,6 @@ $on_mod(Loaded) {
   setLeadScale(Mod::get()->getSettingValue<int64_t>("extrapolation-amount"));
   (void)listenForSettingChanges<int64_t>(
       "extrapolation-amount", [](int64_t value) { setLeadScale(value); });
-  g_smoothClicks = Mod::get()->getSettingValue<bool>("smooth-clicks");
-  (void)listenForSettingChanges<bool>(
-      "smooth-clicks", [](bool value) { g_smoothClicks = value; });
   // The prediction check is a debug tool with no setting in public builds.
   // It is turned on by a file named "prediction-check" in the mod's save
   // folder (kept across updates), or by the setting of a private build's
@@ -513,67 +509,7 @@ static void extrapolateReleaseButton(PlayerObject *player,
   player->releaseButton(button);
 }
 
-// The "Smooth Clicks" setting. A click changes the path the icon is already
-// drawn ahead on, so the icon moves over to the new path at once. With this it
-// goes half of the way at once and the rest within a few milliseconds. Only an
-// offset for the draw.
-struct ClickSmoother {
-  static constexpr double kSeconds = 0.008;
-  static constexpr float kMaxJump = 20.f; // further is a teleport
-
-  bool known = false;
-  bool holding = false;     // the button at the end of the last prediction
-  double clock = 0.0;       // the drawn clock of the last frame
-  CCPoint pos = {0, 0};     // where that prediction ended,
-  CCPoint speed = {0, 0};   // and how fast it went there, per second
-  CCPoint from = {0, 0};    // the offset right after the last click
-  double age = 0.0, length = 0.0;
-
-  CCPoint offset() const {
-    if (!(age < length)) {
-      return CCPoint(0.f, 0.f);
-    }
-    return from * static_cast<float>(1.0 - age / length);
-  }
-
-  // Once per frame, with where the icon belongs in it. Returns how far from
-  // there it is drawn.
-  CCPoint next(CCPoint nowPos, CCPoint nowSpeed, bool nowHolding,
-               double nowClock, double lead) {
-    double passed = nowClock - clock;
-    bool usable = known && passed >= 0.0 && passed < 0.1;
-    if (usable) {
-      age += passed;
-      if (nowHolding != holding) {
-        CCPoint jump = pos + speed * static_cast<float>(passed) - nowPos;
-        CCPoint left = offset();
-        float size = std::hypot(jump.x, jump.y);
-        if (std::isfinite(size) && size < kMaxJump) {
-          from = left + jump * 0.5f;
-          age = 0.0;
-          length = std::max(kSeconds, 2.0 * passed);
-        } else {
-          length = 0.0;
-        }
-      }
-    } else {
-      length = 0.0;
-    }
-    // nothing is drawn ahead: nothing was corrected either
-    if (!(lead > 0.0)) {
-      length = 0.0;
-    }
-    known = std::isfinite(nowSpeed.x) && std::isfinite(nowSpeed.y);
-    holding = nowHolding;
-    clock = nowClock;
-    pos = nowPos;
-    speed = nowSpeed;
-    return offset();
-  }
-};
-
 struct PlayerState {
-  ClickSmoother smoother;
   CCPoint lastPos = {0, 0};
   CCPoint lastVel = {0, 0};
   CCPoint prevVel = {0, 0};
@@ -3661,31 +3597,6 @@ class $modify(MyBGL, GJBaseGameLayer) {
           state.path[i].robPos.y = origRob.y;
         }
       }
-      bool held = fakePos.y == origPos.y; // sliding: the trail is straight
-      // The trails end where the icon belongs, also while Smooth Clicks draws
-      // it a little off: they would slide sideways with every click, and the
-      // icon covers their end.
-      CCPoint trailPos = fakeRobPos;
-      if (g_smoothClicks && !platformer && !mirroring && !real->m_isLocked) {
-        // the last piece of the prediction: its speed
-        CCPoint speed = {0, 0};
-        if (state.pathCount > 0) {
-          auto &end = state.path[state.pathCount - 1];
-          CCPoint start =
-              state.pathCount > 1 ? state.path[state.pathCount - 2].pos : origPos;
-          CCPoint moved = end.pos - start;
-          if (end.frames > 1e-4 && std::hypot(moved.x, moved.y) < 30.f) {
-            speed = moved * static_cast<float>(60.0 / end.frames);
-          }
-        }
-        CCPoint offset = state.smoother.next(
-            fakePos, speed, isHoldingJump(fake),
-            state.simulated + renderAdvanceSeconds(), renderAdvanceSeconds());
-        fakePos = fakePos + offset;
-        fakeRobPos = fakeRobPos + offset;
-      } else {
-        state.smoother.known = false;
-      }
       // CCNode level: moves the drawn icon only, never PlayerObject's own
       // setPosition (which updates the hitbox state)
       real->CCNode::setPosition(fakePos);
@@ -3713,11 +3624,12 @@ class $modify(MyBGL, GJBaseGameLayer) {
       HardStreak *trail = real->m_waveTrail;
       if (!mirroring && real->m_isDart && trail && trail->m_drawStreak &&
           trail->m_pointArray && trail->m_pointArray->count() > 0) {
-        CCPoint shift = trailPos - origRob;
+        CCPoint shift = fakeRobPos - origRob;
         if (std::isfinite(shift.x) && std::isfinite(shift.y) &&
             (shift.x != 0.f || shift.y != 0.f)) {
           CCPoint &origEnd = isP2 ? origP2TrailEnd : origP1TrailEnd;
           origEnd = trail->m_currentPoint;
+          bool held = fakePos.y == origPos.y; // sliding: drawn straight
           int turns = held ? 0 : state.turnCount;
           for (int i = 0; i < turns; ++i) {
             trail->addPoint(origEnd + state.turns[i]);
@@ -3732,7 +3644,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
       // the icon trail (every game mode) and the ship / UFO / swing fire
       // (at a mirror portal: below, once the camera is known)
       if (!mirroring) {
-        CCPoint shift = trailPos - origRob;
+        CCPoint shift = fakeRobPos - origRob;
         if (std::isfinite(shift.x) && std::isfinite(shift.y) &&
             (shift.x != 0.f || shift.y != 0.f)) {
           int base = isP2 ? 2 : 0;
