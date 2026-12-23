@@ -36,6 +36,21 @@
 			"type": "bool",
 			"default": false
 		},
+		"extrapolation-amount": {
+			"name": "Extrapolation Amount (%)",
+			"description": "How far ahead the icon, the camera and moving objects are drawn. <cg>100</c> is the automatic amount for your display. Higher draws further ahead, but the icon is corrected more after a click. Lower draws less far ahead and is less smooth. Only the drawing changes, never the physics.",
+			"type": "int",
+			"default": 100,
+			"min": 0,
+			"max": 200,
+			"control": {
+				"slider": true,
+				"slider-step": 5,
+				"arrows": true,
+				"arrow-step": 5,
+				"input": true
+			}
+		},
 		"check-updates": {
 			"name": "Check for Updates",
 			"description": "Asks GitHub once per game start whether a newer release of this fork exists and offers to install it from the main menu. Nothing is installed without your click.",

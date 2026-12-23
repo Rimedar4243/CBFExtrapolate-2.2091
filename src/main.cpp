@@ -33,6 +33,13 @@ using namespace geode::prelude;
 static bool g_softToggle = false;
 static bool g_extrapolating = false;
 static bool g_predictionCheck = false;
+// The "extrapolation-amount" setting: 1 is the automatic lead.
+static double g_leadScale = 1.0;
+
+static void setLeadScale(int64_t percent) {
+  g_leadScale =
+      static_cast<double>(std::clamp<int64_t>(percent, 0, 200)) / 100.0;
+}
 
 // Longest lead ever drawn (enough for a steady 20 fps). A longer one only
 // comes from a stutter, and drawing that far ahead would throw the icon and
@@ -61,6 +68,9 @@ $on_mod(Loaded) {
   g_softToggle = Mod::get()->getSettingValue<bool>("soft-toggle");
   (void)listenForSettingChanges<bool>(
       "soft-toggle", [](bool value) { g_softToggle = value; });
+  setLeadScale(Mod::get()->getSettingValue<int64_t>("extrapolation-amount"));
+  (void)listenForSettingChanges<int64_t>(
+      "extrapolation-amount", [](int64_t value) { setLeadScale(value); });
   // The prediction check is a debug tool with no setting in public builds.
   // It is turned on by a file named "prediction-check" in the mod's save
   // folder (kept across updates), or by the setting of a private build's
@@ -2986,6 +2996,9 @@ class $modify(MyBGL, GJBaseGameLayer) {
     // display interval (the frame is on screen about one interval later).
     // With the pacer both parts come from the even presentation clock instead
     // of this frame's jittery CPU delta (see FramePacer).
+    // The setting scales the constant part only: the remainder of the clock is
+    // what makes the movement even. Below 100% a frame can have nothing left
+    // to draw ahead, so the movement gets closer to the plain physics steps.
     double advanceCache = -1.0;
     auto renderAdvanceSeconds = [&]() -> double {
       if (m_resumeTimer > 0) {
@@ -3007,14 +3020,15 @@ class $modify(MyBGL, GJBaseGameLayer) {
         return advance;
       }
       if (usePacer) {
-        advance = pacer.phase + std::max(pacer.dtSmooth, 0.5 * quantum);
+        advance = pacer.phase +
+                  g_leadScale * std::max(pacer.dtSmooth, 0.5 * quantum);
       } else {
         double frameDt = m_fields->m_frameDt;
         if (!std::isfinite(frameDt) || frameDt < 0.0) {
           frameDt = 0.0;
         }
         frameDt = std::min(frameDt, kMaxFallbackInterval);
-        advance = m_extraDelta + std::max(frameDt, 0.5 * quantum);
+        advance = m_extraDelta + g_leadScale * std::max(frameDt, 0.5 * quantum);
       }
       if (!std::isfinite(advance) || advance < 0.0) {
         advance = 0.0;
@@ -3796,7 +3810,8 @@ class $modify(MyBGL, GJBaseGameLayer) {
                            renderAdvanceSeconds(), m_fields->m_frameDt,
                            m_fields->p1.hitAhead, cameraExtrapolated);
       double plainLead =
-          m_extraDelta + std::max(m_fields->m_frameDt, 0.5 * stepQuantum());
+          m_extraDelta +
+          g_leadScale * std::max(m_fields->m_frameDt, 0.5 * stepQuantum());
       g_timingCheck.add(getCurrentTimestamp(), m_fields->p1.simulated,
                         renderAdvanceSeconds(), plainLead,
                         usePacer && pacer.regular);

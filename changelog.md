@@ -1,4 +1,5 @@
 # 2.5.9
+- New setting: Extrapolation Amount, a slider for how far ahead the game is drawn. 100% is the automatic amount used so far
 - Camera extrapolation fixed: when the camera follows the icon up or down it now moves ahead together with it. Before, only the icon did, so it ran ahead of the camera and the level stuttered vertically, more so on screens with a lower refresh rate
 - The predicted camera is now stepped the same way the game does it, which keeps it exact at lower refresh rates
 - Objects moved by triggers are now drawn ahead together with the camera. Before, objects that travel with the player stayed behind and jittered on screen
