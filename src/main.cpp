@@ -520,12 +520,17 @@ struct PlatformerChoice {
   static constexpr float kMemory = 0.08f;  // weight of the newest step
   static constexpr float kFarthest = 10.f; // one teleport is not everything
 
-  uint64_t step = 0; // the step both were predicted for, 0: none
-  uint32_t epoch = 0;
-  int buttons = 0;
-  bool hasFull = false;
-  CCPoint full = {0, 0};
-  CCPoint simple = {0, 0};
+  struct Guess {
+    uint64_t step = 0; // the step both were predicted for, 0: none
+    uint32_t epoch = 0;
+    int buttons = 0;
+    bool hasFull = false;
+    CCPoint full = {0, 0};
+    CCPoint simple = {0, 0};
+  };
+  // A step is complete, and compared, only when the next one starts. By then
+  // that next one has been predicted already, so each has its own place.
+  std::array<Guess, 4> guesses{};
 
   float fullOff = 0.f; // recent distance to the real position
   float simpleOff = 0.f;
@@ -537,18 +542,40 @@ struct PlatformerChoice {
     return std::isfinite(d) ? std::min(d, kFarthest) : kFarthest;
   }
 
+  Guess &at(uint64_t step) { return guesses[step % guesses.size()]; }
+
+  void guessSimple(uint64_t step, uint32_t epoch, int buttons, CCPoint pos) {
+    Guess &guess = at(step);
+    if (guess.step != step || guess.epoch != epoch ||
+        guess.buttons != buttons) {
+      guess = Guess();
+      guess.step = step;
+      guess.epoch = epoch;
+      guess.buttons = buttons;
+    }
+    guess.simple = pos;
+  }
+
+  void guessFull(uint64_t step, CCPoint pos) {
+    Guess &guess = at(step);
+    if (guess.step == step) {
+      guess.full = pos;
+      guess.hasFull = true;
+    }
+  }
+
   // Once GD has really done the step. False when there was nothing to compare.
   bool judge(CCPoint real, uint64_t nowStep, uint32_t nowEpoch,
              int nowButtons) {
-    bool usable = step != 0 && step == nowStep && hasFull &&
-                  epoch == nowEpoch && buttons == nowButtons;
-    step = 0;
-    hasFull = false;
+    Guess &guess = at(nowStep);
+    bool usable = nowStep != 0 && guess.step == nowStep && guess.hasFull &&
+                  guess.epoch == nowEpoch && guess.buttons == nowButtons;
+    guess.step = 0;
     if (!usable) {
       return false;
     }
-    fullOff += kMemory * (distance(real, full) - fullOff);
-    simpleOff += kMemory * (distance(real, simple) - simpleOff);
+    fullOff += kMemory * (distance(real, guess.full) - fullOff);
+    simpleOff += kMemory * (distance(real, guess.simple) - simpleOff);
     compared = std::min(compared + 1, kWarmup);
     if (compared >= kWarmup) {
       // a little in favour of the one in use, so they do not take turns
@@ -672,11 +699,12 @@ struct PredictionCheckStats {
                   clicks, corrections, correctionSum / corrections,
                   correctionMax);
       }
-      if (choices > 0) {
+      if (platformer) {
+        double compared = static_cast<double>(std::max<uint64_t>(choices, 1));
         log::info("Platformer check: {} steps compared, full prediction off by "
                   "{:.3f} units on average, simple one by {:.3f}, full one "
                   "drawn in {}",
-                  choices, fullSum / choices, simpleSum / choices, fullDrawn);
+                  choices, fullSum / compared, simpleSum / compared, fullDrawn);
       }
       for (size_t i = 0; i < modes.size(); ++i) {
         const auto &m = modes[i];
@@ -1860,13 +1888,13 @@ static int heldButtons(PlayerObject *p) {
 static void judgePlatformer(PlayerObject *real, PlayerState &state) {
   auto &choice = state.choice;
   if (real->m_isDead || real->m_isLocked) {
-    choice.step = 0;
+    choice.guesses = {};
     return;
   }
   CCPoint pos = real->getPosition();
   bool drawn = choice.useFull;
-  CCPoint full = choice.full;
-  CCPoint simple = choice.simple;
+  CCPoint full = choice.at(state.realSteps).full;
+  CCPoint simple = choice.at(state.realSteps).simple;
   if (choice.judge(pos, state.realSteps, state.inputEpoch,
                    heldButtons(real)) &&
       g_predictionCheck) {
@@ -3482,8 +3510,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
               end = stepStart + moved * static_cast<float>(1.0 / fraction);
             }
             if (platformer && recordedSteps == 1) {
-              state.choice.full = end;
-              state.choice.hasFull = true;
+              state.choice.guessFull(step, end);
             }
             if (!g_predictionCheck) {
               return;
@@ -3756,7 +3783,6 @@ class $modify(MyBGL, GJBaseGameLayer) {
         double left = renderAdvanceSeconds() / quantum; // in steps
         bool sideways = real->m_isSideways;
         bool stops = !m_gameState.m_isDualMode;
-        state.choice.step = 0;
         auto stepAhead = [&](int ahead) {
           return CCPoint(
               platformerGlide(movedNow.x, movedBefore.x, ahead, sideways),
@@ -3782,10 +3808,8 @@ class $modify(MyBGL, GJBaseGameLayer) {
             next = stopAtSolids(real, next, 1.0);
           }
           uint64_t step = state.realSteps + 1;
-          state.choice.step = step;
-          state.choice.epoch = state.inputEpoch;
-          state.choice.buttons = heldButtons(real);
-          state.choice.simple = origPos + next;
+          state.choice.guessSimple(step, state.inputEpoch, heldButtons(real),
+                                   origPos + next);
           if (!g_predictionCheck || state.choice.useFull) {
             return;
           }
