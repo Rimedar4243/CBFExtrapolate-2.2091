@@ -509,7 +509,57 @@ static void extrapolateReleaseButton(PlayerObject *player,
   player->releaseButton(button);
 }
 
+// Platformer levels: the icon can be predicted with a simulated copy of the
+// player, like in the other levels, or simply by letting it go on the way it
+// moved in the last steps. The copy knows jumps, landings and walls exactly,
+// but not everything a platformer level can do (it does not ride on a moving
+// platform, for example). Both are compared with where GD really put the
+// player, and the one that was closer lately is drawn.
+struct PlatformerChoice {
+  static constexpr int kWarmup = 30;       // steps compared before a choice
+  static constexpr float kMemory = 0.08f;  // weight of the newest step
+  static constexpr float kFarthest = 10.f; // one teleport is not everything
+
+  uint64_t step = 0; // the step both were predicted for, 0: none
+  uint32_t epoch = 0;
+  int buttons = 0;
+  bool hasFull = false;
+  CCPoint full = {0, 0};
+  CCPoint simple = {0, 0};
+
+  float fullOff = 0.f; // recent distance to the real position
+  float simpleOff = 0.f;
+  int compared = 0;
+  bool useFull = false;
+
+  static float distance(CCPoint a, CCPoint b) {
+    float d = std::hypot(a.x - b.x, a.y - b.y);
+    return std::isfinite(d) ? std::min(d, kFarthest) : kFarthest;
+  }
+
+  // Once GD has really done the step. False when there was nothing to compare.
+  bool judge(CCPoint real, uint64_t nowStep, uint32_t nowEpoch,
+             int nowButtons) {
+    bool usable = step != 0 && step == nowStep && hasFull &&
+                  epoch == nowEpoch && buttons == nowButtons;
+    step = 0;
+    hasFull = false;
+    if (!usable) {
+      return false;
+    }
+    fullOff += kMemory * (distance(real, full) - fullOff);
+    simpleOff += kMemory * (distance(real, simple) - simpleOff);
+    compared = std::min(compared + 1, kWarmup);
+    if (compared >= kWarmup) {
+      // a little in favour of the one in use, so they do not take turns
+      useFull = fullOff <= simpleOff + (useFull ? 0.1f : 0.01f);
+    }
+    return true;
+  }
+};
+
 struct PlayerState {
+  PlatformerChoice choice;
   CCPoint lastPos = {0, 0};
   CCPoint lastVel = {0, 0};
   CCPoint prevVel = {0, 0};
@@ -607,6 +657,8 @@ struct PredictionCheckStats {
   bool wasHolding = false;
   int logged = 0;
   bool platformer = false;
+  uint64_t choices = 0, fullDrawn = 0; // see PlatformerChoice
+  double fullSum = 0.0, simpleSum = 0.0;
 
   void report(const char *when) {
     if (realSteps > 0) {
@@ -619,6 +671,12 @@ struct PredictionCheckStats {
                   "put right after one, by {:.2f} units on average (max {:.2f})",
                   clicks, corrections, correctionSum / corrections,
                   correctionMax);
+      }
+      if (choices > 0) {
+        log::info("Platformer check: {} steps compared, full prediction off by "
+                  "{:.3f} units on average, simple one by {:.3f}, full one "
+                  "drawn in {}",
+                  choices, fullSum / choices, simpleSum / choices, fullDrawn);
       }
       for (size_t i = 0; i < modes.size(); ++i) {
         const auto &m = modes[i];
@@ -1070,8 +1128,10 @@ struct ObjectMotion {
   // player or the camera stays exactly with it. Any other movement goes on as
   // long as it is steady: a jump or a move that just started is not continued,
   // and never for more than two steps, so a move that ends hardly overshoots.
+  // `locked` is set when it moves with one of them.
   static double ahead(double moved, double before, const Leader &player,
-                      const Leader &camera, double steps) {
+                      const Leader &camera, double steps,
+                      bool *locked = nullptr) {
     const Leader *leader = nullptr;
     double rest = moved;
     for (auto *candidate : {&player, &camera}) {
@@ -1081,6 +1141,9 @@ struct ObjectMotion {
         leader = candidate;
         rest = left;
       }
+    }
+    if (leader && locked) {
+      *locked = true;
     }
     double restBefore = leader ? before - leader->prev : before;
     double steady = 0.0;
@@ -1236,16 +1299,23 @@ struct ObjectMotion {
 
   // xScale: how the mirror transition draws a movement to the right, from 1
   // (as it is) to -1 (fully mirrored)
+  // light: only what moves with the player or the camera (see LoadGuard)
   void shift(CCPoint playerAhead, CCPoint cameraAhead, double steps,
-             double xScale) {
+             double xScale, bool light) {
     playerX.ahead = playerAhead.x;
     playerY.ahead = playerAhead.y;
     cameraX.ahead = cameraAhead.x;
     cameraY.ahead = cameraAhead.y;
     shiftTracked(steps, xScale);
     for (auto *group : moving) {
-      double x = ahead(group->x, group->prevX, playerX, cameraX, steps);
-      double y = ahead(group->y, group->prevY, playerY, cameraY, steps);
+      bool locked = false;
+      double x =
+          ahead(group->x, group->prevX, playerX, cameraX, steps, &locked);
+      double y =
+          ahead(group->y, group->prevY, playerY, cameraY, steps, &locked);
+      if (light && !locked) {
+        continue;
+      }
       if (!std::isfinite(x) || !std::isfinite(y) ||
           (std::fabs(x) < 0.01 && std::fabs(y) < 0.01)) {
         continue;
@@ -1289,6 +1359,68 @@ struct ObjectMotion {
   }
 };
 
+// Drawing thousands of moving objects ahead can cost a slow device more
+// smoothness than it gives. When the game runs below about 140 fps and that
+// work takes a large part of each frame, only the objects that move with the
+// player or the camera are still drawn ahead (they would jitter otherwise).
+// Tried again after a while, less often each time it was too much.
+struct LoadGuard {
+  static constexpr double kSlowFrame = 0.007; // seconds
+  static constexpr double kShare = 0.12;      // of the time of a frame
+  static constexpr double kGain = 0.05;
+  static constexpr double kFirstRest = 4.0; // seconds
+  static constexpr double kLongestRest = 32.0;
+  static constexpr int kMeasure = 30; // frames before a verdict
+  static constexpr int kFine = 1200;  // frames without trouble
+
+  bool light = false;
+  double lastFrame = 0.0;
+  double spent = 0.0; // in this frame
+  double frame = 0.0; // averages
+  double work = 0.0;
+  double until = 0.0;
+  double rest = kFirstRest;
+  int measured = 0;
+
+  void add(double seconds) {
+    if (seconds > 0.0) {
+      spent += seconds;
+    }
+  }
+
+  void endFrame(double now) {
+    double length = now - lastFrame;
+    double mine = spent;
+    lastFrame = now;
+    spent = 0.0;
+    if (!(length > 0.0) || length > 0.25) {
+      return; // the first one, a pause or a long stutter
+    }
+    if (light) {
+      if (now >= until) {
+        light = false;
+        measured = 0;
+      }
+      return;
+    }
+    if (measured == 0) {
+      frame = length;
+      work = mine;
+    } else {
+      frame += kGain * (length - frame);
+      work += kGain * (mine - work);
+    }
+    measured = std::min(measured + 1, kFine);
+    if (measured >= kMeasure && frame > kSlowFrame && work > kShare * frame) {
+      light = true;
+      until = now + rest;
+      rest = std::min(rest * 2.0, kLongestRest);
+    } else if (measured >= kFine) {
+      rest = kFirstRest;
+    }
+  }
+};
+
 // Prediction check, object part: how many objects are drawn ahead per frame
 // and what that costs.
 struct ObjectCheck {
@@ -1297,6 +1429,7 @@ struct ObjectCheck {
   double seconds = 0, longest = 0;
   double stepSeconds = 0, longestStep = 0;
   uint64_t inGroups = 0, onScreen = 0; // summed over those steps
+  uint64_t lightFrames = 0;            // see LoadGuard
 
   // a physics step with running rotate, follow or scale triggers
   void followed(const ObjectMotion &motion, double spent) {
@@ -1327,6 +1460,9 @@ struct ObjectCheck {
                 "average (most {}), {:.0f} us per frame (longest {:.0f})",
                 frames, objects / frames, most, 1e6 * seconds / frames,
                 1e6 * longest);
+    }
+    if (lightFrames > 0) {
+      log::info("Object check: {} frames in light mode", lightFrames);
     }
     if (steps > 0) {
       log::info("Object check: {} steps with rotate / follow triggers, {:.0f} "
@@ -1623,6 +1759,33 @@ static bool isHoldingJump(PlayerObject *p) {
   return p->m_holdingButtons.count(kJump) && p->m_holdingButtons.at(kJump);
 }
 
+static int heldButtons(PlayerObject *p) {
+  return (isHoldingJump(p) ? 1 : 0) | (p->m_holdingLeft ? 2 : 0) |
+         (p->m_holdingRight ? 4 : 0);
+}
+
+// Like checkPrediction, but always on in platformer levels.
+static void judgePlatformer(PlayerObject *real, PlayerState &state) {
+  auto &choice = state.choice;
+  if (real->m_isDead || real->m_isLocked) {
+    choice.step = 0;
+    return;
+  }
+  CCPoint pos = real->getPosition();
+  bool drawn = choice.useFull;
+  CCPoint full = choice.full;
+  CCPoint simple = choice.simple;
+  if (choice.judge(pos, state.realSteps, state.inputEpoch,
+                   heldButtons(real)) &&
+      g_predictionCheck) {
+    auto &s = g_checkStats;
+    s.choices++;
+    s.fullDrawn += drawn ? 1 : 0;
+    s.fullSum += PlatformerChoice::distance(pos, full);
+    s.simpleSum += PlatformerChoice::distance(pos, simple);
+  }
+}
+
 // Called at the start of each real physics step: the previous step is
 // complete, collisions included.
 static void checkPrediction(PlayerObject *real, PlayerState &state) {
@@ -1803,11 +1966,10 @@ static double rotationLead(PlayerObject *player, PlayerObject *fake,
   return std::clamp(lead, -kMaxRotationLead, kMaxRotationLead);
 }
 
-// Platformer levels are drawn without a simulated copy of the player: the
+// The simple way to draw platformer levels ahead (see PlatformerChoice): the
 // icon goes on the way it moved in the last physics steps, up to the next
-// solid block. Nothing in the level can be touched that way (items,
-// checkpoints, moving platforms). This is how far it moved in the last two
-// steps; false when that is not known, or when it jumped to another place.
+// solid block. This is how far it moved in the last two steps; false when
+// that is not known, or when it jumped to another place.
 static bool platformerSteps(PlayerObject *player, const PlayerState &state,
                             CCPoint &now, CCPoint &before) {
   if (state.stepStarts < 2 || player->m_isLocked || player->m_isDead) {
@@ -2364,6 +2526,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
     double m_frameDt = 0.0;
     FramePacer m_pacer;
     ObjectMotion m_objectMotion;
+    LoadGuard m_loadGuard;
     std::vector<GameObject *> m_nearSlopes; // platformer, see stopAtSlope()
 
     // Buffers the draw reuses every frame, so their memory is allocated once
@@ -2755,8 +2918,9 @@ class $modify(MyBGL, GJBaseGameLayer) {
       }
     }
     GJBaseGameLayer::processMoveActionsStep(dt, visibleFrame);
-    if (!g_softToggle && m_player1 && m_effectManager) {
-      double begin = g_predictionCheck ? getCurrentTimestamp() : 0.0;
+    if (!g_softToggle && m_player1 && m_effectManager &&
+        !m_fields->m_loadGuard.light) {
+      double begin = getCurrentTimestamp();
       auto &motion = m_fields->m_objectMotion;
       for (auto *command : m_effectManager->m_rotationActionVector) {
         if (command) {
@@ -2778,8 +2942,12 @@ class $modify(MyBGL, GJBaseGameLayer) {
           motion.follow(phys::getGroup(this, node->getTag()));
         }
       }
-      if (g_predictionCheck && !motion.tracked.empty()) {
-        g_objectCheck.followed(motion, getCurrentTimestamp() - begin);
+      if (!motion.tracked.empty()) {
+        double spent = getCurrentTimestamp() - begin;
+        m_fields->m_loadGuard.add(spent);
+        if (g_predictionCheck) {
+          g_objectCheck.followed(motion, spent);
+        }
       }
     }
   }
@@ -2872,7 +3040,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
     };
     hideFakePlayers();
 
-    // drawn ahead in a simpler way, see platformerSteps()
+    // drawn ahead in one of two ways, see PlatformerChoice
     bool platformer = inPlatformer();
 
     bool paused = playLayer->getChildByType<PauseLayer>(0) != nullptr ||
@@ -2969,7 +3137,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
     bool hasP1 = m_player1 != nullptr;
     bool hasP2 = m_player2 != nullptr;
 
-    if (m_objectLayer && !platformer) {
+    if (m_objectLayer) {
       if (hasP1) {
         if (!m_fields->m_fakePlayer1 ||
             m_fields->m_fakePlayer1->getParent() != this) {
@@ -3205,12 +3373,25 @@ class $modify(MyBGL, GJBaseGameLayer) {
           // Prediction check: only steps of a prediction no click has
           // changed yet line up one to one with GD's own steps (at time warp
           // 1 or more). Writes only the mod's own record.
-          bool recordCheck = g_predictionCheck &&
+          bool recordCheck = (g_predictionCheck || platformer) &&
                              stepQuantum() * kPhysicsTps > 0.999;
           int recordedSteps = 0;
           auto recordStep = [&](CCPoint stepStart, double fraction) {
             recordedSteps++;
             uint64_t step = state.realSteps + recordedSteps;
+            // above 240 fps the lead is always a bit short of a whole step
+            CCPoint end = player->getPosition();
+            CCPoint moved = end - stepStart;
+            if (std::hypot(moved.x, moved.y) < 30.f) { // not a teleport
+              end = stepStart + moved * static_cast<float>(1.0 / fraction);
+            }
+            if (platformer && recordedSteps == 1) {
+              state.choice.full = end;
+              state.choice.hasFull = true;
+            }
+            if (!g_predictionCheck) {
+              return;
+            }
             auto &slot = state.predicted[step % state.predicted.size()];
             // keep the earliest prediction of a step: it looked furthest
             // ahead, like the frame that showed it
@@ -3223,12 +3404,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
             slot.drawn = static_cast<float>(fraction);
             slot.holding = isHoldingJump(player);
             g_checkStats.recorded++;
-            // above 240 fps the lead is always a bit short of a whole step
-            slot.pos = player->getPosition();
-            CCPoint moved = slot.pos - stepStart;
-            if (std::hypot(moved.x, moved.y) < 30.f) { // not a teleport
-              slot.pos = stepStart + moved * static_cast<float>(1.0 / fraction);
-            }
+            slot.pos = end;
           };
 
           auto updatePlayerStep = [&](double dtFrames) {
@@ -3266,7 +3442,10 @@ class $modify(MyBGL, GJBaseGameLayer) {
             phys::teleported = {};
 
             this->checkCollisions(player, delta, true);
-            phys::checkSpawnObjects(this, player);
+            // (a platformer level has no triggers that go off at a position)
+            if (!platformer) {
+              phys::checkSpawnObjects(this, player);
+            }
             m_fields->m_teleportYOffset += phys::teleported.y;
             // Only when it ran into something deadly: the next click may well
             // avoid that. Otherwise GD really sets the icon on the block (the
@@ -3443,11 +3622,8 @@ class $modify(MyBGL, GJBaseGameLayer) {
     // Shared by P1 and P2; only the click filter differs.
     auto extrapolateRealPlayer = [&](bool isP2) {
       PlayerObject *real = isP2 ? m_player2 : m_player1;
-      // (no fake player in platformer levels: nothing below writes to it then)
       PlayerObject *fake =
-          platformer
-              ? real
-              : (isP2 ? m_fields->m_fakePlayer2 : m_fields->m_fakePlayer1);
+          isP2 ? m_fields->m_fakePlayer2 : m_fields->m_fakePlayer1;
       auto &state = isP2 ? m_fields->p2 : m_fields->p1;
       if (state.lastTime == 0 || dead) {
         return;
@@ -3484,6 +3660,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
         double left = renderAdvanceSeconds() / quantum; // in steps
         bool sideways = real->m_isSideways;
         bool stops = !m_gameState.m_isDualMode;
+        state.choice.step = 0;
         auto stepAhead = [&](int ahead) {
           return CCPoint(
               platformerGlide(movedNow.x, movedBefore.x, ahead, sideways),
@@ -3503,12 +3680,19 @@ class $modify(MyBGL, GJBaseGameLayer) {
           state.path[state.pathCount++] = {origPos + shift, origRob + shift,
                                            part * quantum * 60.0, 0};
         }
-        if (g_predictionCheck && quantum * kPhysicsTps > 0.999) {
+        if (quantum * kPhysicsTps > 0.999) {
           CCPoint next = stepAhead(1);
           if (stops) {
             next = stopAtSolids(real, next, 1.0);
           }
           uint64_t step = state.realSteps + 1;
+          state.choice.step = step;
+          state.choice.epoch = state.inputEpoch;
+          state.choice.buttons = heldButtons(real);
+          state.choice.simple = origPos + next;
+          if (!g_predictionCheck || state.choice.useFull) {
+            return;
+          }
           auto &slot = state.predicted[step % state.predicted.size()];
           if (slot.step != step || slot.epoch != state.inputEpoch) {
             g_checkStats.recorded++;
@@ -3577,8 +3761,33 @@ class $modify(MyBGL, GJBaseGameLayer) {
         fakePos = fake->getPosition();
         fakeRobPos = fake->m_position;
       } else {
+        // The simple way first: it reads GD's list of blocks nearby, which the
+        // simulated player overwrites (it is put back below). Its path is kept
+        // in case it is the one to draw.
         predictPlatformer();
-        if (state.pathCount > 0) {
+        std::array<PlayerState::PathPoint, kMaxPlatformerSteps + 1> path;
+        int pathCount = std::min<int>(state.pathCount,
+                                      static_cast<int>(path.size()));
+        std::copy_n(state.path.begin(), pathCount, path.begin());
+        PlayerObject *copy = fake;
+        fake = real; // nothing below writes to it
+        bool simulate = copy && !m_gameState.m_isDualMode && !real->m_isLocked;
+        if (simulate) {
+          fake = copy;
+          predictWithFake();
+          fakePos = fake->getPosition();
+          fakeRobPos = fake->m_position;
+        }
+        if (!simulate || !state.choice.useFull) {
+          fake = real;
+          fakePos = origPos;
+          fakeRobPos = origRob;
+          std::copy_n(path.begin(), pathCount, state.path.begin());
+          state.pathCount = pathCount;
+          state.turnCount = 0;
+          state.hitAhead = false;
+        }
+        if (fake == real && state.pathCount > 0) {
           fakePos = state.path[state.pathCount - 1].pos;
           fakeRobPos = state.path[state.pathCount - 1].robPos;
         }
@@ -3918,8 +4127,9 @@ class $modify(MyBGL, GJBaseGameLayer) {
     // objects moved by triggers go ahead together with the camera
     auto &objectMotion = m_fields->m_objectMotion;
     double objectTime = 0.0;
+    auto &loadGuard = m_fields->m_loadGuard;
     if (cameraExtrapolated && simulatedP1) {
-      double begin = g_predictionCheck ? getCurrentTimestamp() : 0.0;
+      double begin = getCurrentTimestamp();
       if (mirroring) {
         objectMotion.mirror(m_activeObjects, m_activeObjectsCount, realMirror,
                             drawnMirror);
@@ -3927,10 +4137,9 @@ class $modify(MyBGL, GJBaseGameLayer) {
       objectMotion.shift(aheadP1,
                          m_gameState.m_cameraPosition - camState.cameraPosition,
                          renderAdvanceSeconds() / stepQuantum(),
-                         1.0 - 2.0 * drawnMirror.turn);
-      if (g_predictionCheck) {
-        objectTime = getCurrentTimestamp() - begin;
-      }
+                         1.0 - 2.0 * drawnMirror.turn, loadGuard.light);
+      objectTime = getCurrentTimestamp() - begin;
+      loadGuard.add(objectTime);
     }
 
     hideFakePlayers();
@@ -3942,15 +4151,20 @@ class $modify(MyBGL, GJBaseGameLayer) {
 
     if (!objectMotion.shifted.empty() || !objectMotion.rotated.empty() ||
         !objectMotion.scaled.empty()) {
-      double begin = g_predictionCheck ? getCurrentTimestamp() : 0.0;
+      double begin = getCurrentTimestamp();
       size_t count = objectMotion.shifted.size();
       size_t turned = objectMotion.rotated.size();
       objectMotion.restore();
+      double restored = getCurrentTimestamp() - begin;
+      loadGuard.add(restored);
       if (g_predictionCheck) {
-        g_objectCheck.add(count, turned,
-                          objectTime + getCurrentTimestamp() - begin);
+        g_objectCheck.add(count, turned, objectTime + restored);
       }
     }
+    if (g_predictionCheck && loadGuard.light) {
+      g_objectCheck.lightFrames++;
+    }
+    loadGuard.endFrame(getCurrentTimestamp());
 
     if (cameraExtrapolated) {
       // the camera only moves ahead with simulated players, so
@@ -4175,6 +4389,9 @@ class $modify(MyPlayer, PlayerObject) {
       // the previous physics step is complete here: compare it with what
       // the prediction drew for it (reads only)
       checkPrediction(this, *state);
+      if (this->m_isPlatformer) {
+        judgePlatformer(this, *state);
+      }
       // Click Between Frames splits a step at a click: the step count no
       // longer lines up with the predictions made before it
       if (std::fabs(dt - 0.25f) > 1e-4f) {
