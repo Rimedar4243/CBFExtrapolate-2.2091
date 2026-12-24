@@ -1359,6 +1359,98 @@ struct ObjectMotion {
   }
 };
 
+// A static camera can follow an object instead of the player, and objects can
+// mark the edges the camera stays within. GD reads their position whenever it
+// updates the camera. The camera drawn ahead needs them as far ahead as the
+// icon, or it stands still while the icon moves on. So their movement is
+// noted in every step, and only while the camera is calculated for the draw
+// they count as further ahead. No physics runs in between, and the exact
+// position is put back right after it.
+struct CameraTargets {
+  static constexpr int kMost = 6; // followed in x and y, four edges
+
+  struct Target {
+    GameObject *object = nullptr;
+    double x = 0, y = 0; // position after the last step
+    double moveX = 0, moveY = 0;
+    double prevX = 0, prevY = 0;
+  };
+  std::array<Target, kMost> targets{};
+  int count = 0;
+  uint64_t step = 0;
+
+  void clear() {
+    count = 0;
+    step = 0;
+  }
+
+  // Once per physics step, after GD has moved the objects. Reads only.
+  void note(GJBaseGameLayer *layer, uint64_t now) {
+    const auto &state = layer->m_gameState;
+    const int ids[kMost] = {static_cast<int>(state.m_staticFollowGroup.x),
+                            static_cast<int>(state.m_staticFollowGroup.y),
+                            state.m_cameraEdgeValue0,
+                            state.m_cameraEdgeValue1,
+                            state.m_cameraEdgeValue2,
+                            state.m_cameraEdgeValue3};
+    std::array<Target, kMost> before = targets;
+    int known = step + 1 == now ? count : 0;
+    step = now;
+    count = 0;
+    for (int id : ids) {
+      GameObject *object = id > 0 ? layer->tryGetMainObject(id) : nullptr;
+      if (!object) {
+        continue;
+      }
+      auto same = [object](const Target &t) { return t.object == object; };
+      if (std::any_of(targets.begin(), targets.begin() + count, same)) {
+        continue;
+      }
+      Target target;
+      target.object = object;
+      target.x = object->m_positionX;
+      target.y = object->m_positionY;
+      auto old = std::find_if(before.begin(), before.begin() + known, same);
+      if (old != before.begin() + known) {
+        target.moveX = target.x - old->x;
+        target.moveY = target.y - old->y;
+        target.prevX = old->moveX;
+        target.prevY = old->moveY;
+      }
+      targets[count++] = target;
+    }
+  }
+
+  // Runs `calculate` with the objects ahead by `steps` physics steps.
+  // playerAhead: how far ahead the icon is at that time.
+  template <class F>
+  void during(const ObjectMotion &motion, CCPoint playerAhead, double steps,
+              F &&calculate) {
+    std::array<std::pair<double, double>, kMost> real;
+    int used = step == motion.step ? count : 0;
+    ObjectMotion::Leader playerX = motion.playerX;
+    ObjectMotion::Leader playerY = motion.playerY;
+    playerX.ahead = playerAhead.x;
+    playerY.ahead = playerAhead.y;
+    const ObjectMotion::Leader none;
+    for (int i = 0; i < used; ++i) {
+      Target &t = targets[i];
+      real[i] = {t.object->m_positionX, t.object->m_positionY};
+      double x = ObjectMotion::ahead(t.moveX, t.prevX, playerX, none, steps);
+      double y = ObjectMotion::ahead(t.moveY, t.prevY, playerY, none, steps);
+      if (std::isfinite(x) && std::isfinite(y)) {
+        t.object->m_positionX = real[i].first + x;
+        t.object->m_positionY = real[i].second + y;
+      }
+    }
+    calculate();
+    for (int i = 0; i < used; ++i) {
+      targets[i].object->m_positionX = real[i].first;
+      targets[i].object->m_positionY = real[i].second;
+    }
+  }
+};
+
 // Drawing thousands of moving objects ahead can cost a slow device more
 // smoothness than it gives. When the game runs below about 140 fps and that
 // work takes a large part of each frame, only the objects that move with the
@@ -2526,6 +2618,7 @@ class $modify(MyBGL, GJBaseGameLayer) {
     double m_frameDt = 0.0;
     FramePacer m_pacer;
     ObjectMotion m_objectMotion;
+    CameraTargets m_cameraTargets;
     LoadGuard m_loadGuard;
     std::vector<GameObject *> m_nearSlopes; // platformer, see stopAtSlope()
 
@@ -2918,6 +3011,9 @@ class $modify(MyBGL, GJBaseGameLayer) {
       }
     }
     GJBaseGameLayer::processMoveActionsStep(dt, visibleFrame);
+    if (!g_softToggle && m_player1) {
+      m_fields->m_cameraTargets.note(this, m_fields->m_objectMotion.step);
+    }
     if (!g_softToggle && m_player1 && m_effectManager &&
         !m_fields->m_loadGuard.light) {
       double begin = getCurrentTimestamp();
@@ -4005,6 +4101,15 @@ class $modify(MyBGL, GJBaseGameLayer) {
 #endif
           this->updateCamera(static_cast<float>(frames));
         };
+        // an object the camera follows goes ahead together with the icon
+        auto stepWithTargets = [&](CCPoint icon, double covered, double frames,
+                                   int cameraCue) {
+          m_fields->m_cameraTargets.during(
+              m_fields->m_objectMotion,
+              icon - (mirroring ? origP1Rob : origP1),
+              covered / 60.0 / stepQuantum(),
+              [&]() { stepCamera(frames, cameraCue); });
+        };
         auto &path = m_fields->p1;
         g_extrapolating = true;
         if (path.pathCount > 0) {
@@ -4013,16 +4118,18 @@ class $modify(MyBGL, GJBaseGameLayer) {
           // a very long lead (below 30 fps) takes two steps or more at once
           int stride = (path.pathCount + kMaxCameraSteps - 1) / kMaxCameraSteps;
           double frames = 0.0;
+          double covered = 0.0;
           int cameraCue = 0;
           for (int i = 0; i < path.pathCount; ++i) {
             frames += path.path[i].frames;
+            covered += path.path[i].frames;
             cameraCue |= path.path[i].cameraCue;
             if ((i + 1) % stride != 0 && i + 1 < path.pathCount) {
               continue;
             }
             m_player1->CCNode::setPosition(path.path[i].pos);
             m_player1->m_position = path.path[i].robPos;
-            stepCamera(frames, cameraCue);
+            stepWithTargets(path.path[i].pos, covered, frames, cameraCue);
             if (g_predictionCheck && i == 0 && frames >= 0.2 &&
                 frames <= 0.25) {
               g_cameraCheck.predicted(path.realSteps + 1, camBefore,
@@ -4035,7 +4142,8 @@ class $modify(MyBGL, GJBaseGameLayer) {
           m_player1->CCNode::setPosition(drawnPos);
           m_player1->m_position = drawnRob;
         } else {
-          stepCamera(advanceSeconds * 60.0, 0);
+          double frames = advanceSeconds * 60.0;
+          stepWithTargets(m_player1->getPosition(), frames, frames, 0);
         }
         g_extrapolating = false;
 
@@ -4490,6 +4598,7 @@ class $modify(MyPlayLayer, PlayLayer) {
       // the level clock jumps on a reset: resync the presentation clock
       myGL->m_fields->m_pacer.invalidate();
       myGL->m_fields->m_objectMotion.clear();
+      myGL->m_fields->m_cameraTargets.clear();
       myGL->m_fields->m_dualAhead = {};
     }
   }
