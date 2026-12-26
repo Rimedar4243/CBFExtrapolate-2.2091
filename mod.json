@@ -36,6 +36,13 @@
 			"type": "bool",
 			"default": false
 		},
+		"toggle-key": {
+			"name": "Toggle Key",
+			"description": "Turns CBF Extrapolate off and on while playing. The same as Soft Toggle.",
+			"type": "keybind",
+			"default": "F8",
+			"category": "universal"
+		},
 		"extrapolation-amount": {
 			"name": "Extrapolation Amount (%)",
 			"description": "How far ahead the icon, the camera and moving objects are drawn. <cg>100</c> is the automatic amount for your display. Higher draws further ahead, but the icon is corrected more after a click. Lower draws less far ahead and is less smooth. Only the drawing changes, never the physics.",

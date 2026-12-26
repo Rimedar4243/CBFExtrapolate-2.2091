@@ -1,4 +1,5 @@
 # 2.6.0
+- New setting: Toggle Key, a key that turns the mod off and on while playing (F8 unless you change it)
 - Platformer levels: the icon is now predicted with a simulated copy of the player, like in all other levels, so jumps, landings and walls are drawn ahead exactly. The mod compares it with the simpler way of 2.5.9 all the time and draws the one that is closer, for example on moving platforms. Only the drawing moves
 - Lighter on slow devices: when drawing many moving objects ahead takes too much of each frame, only the ones that move with the player or the camera still are. It turns itself on and off
 - When the camera follows an object instead of the player, it is now drawn ahead together with the icon, so the icon no longer jitters there

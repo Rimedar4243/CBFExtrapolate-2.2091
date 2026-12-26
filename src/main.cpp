@@ -31,6 +31,8 @@
 using namespace geode::prelude;
 
 static bool g_softToggle = false;
+// Set when the mod is switched on or off: what was noted before is out of date.
+static bool g_restartPrediction = false;
 static bool g_extrapolating = false;
 static bool g_predictionCheck = false;
 // The "extrapolation-amount" setting: 1 is the automatic lead.
@@ -64,10 +66,27 @@ static bool hasPredictionCheckFile() {
   return file::readString(Mod::get()->getSaveDir() / "prediction-check").isOk();
 }
 
+// The key switches the "soft-toggle" setting, so both always agree.
+static bool onToggleKey(const Keybind &, bool down, bool repeat, double) {
+  if (down && !repeat) {
+    bool off = !Mod::get()->getSettingValue<bool>("soft-toggle");
+    Mod::get()->setSettingValue<bool>("soft-toggle", off);
+    Notification::create(off ? "CBF Extrapolate: Off" : "CBF Extrapolate: On",
+                         off ? NotificationIcon::Error
+                             : NotificationIcon::Success,
+                         0.7f)
+        ->show();
+  }
+  return false; // others may use the same key
+}
+
 $on_mod(Loaded) {
   g_softToggle = Mod::get()->getSettingValue<bool>("soft-toggle");
-  (void)listenForSettingChanges<bool>(
-      "soft-toggle", [](bool value) { g_softToggle = value; });
+  (void)listenForSettingChanges<bool>("soft-toggle", [](bool value) {
+    g_softToggle = value;
+    g_restartPrediction = true;
+  });
+  (void)listenForKeybindSettingPresses("toggle-key", onToggleKey);
   setLeadScale(Mod::get()->getSettingValue<int64_t>("extrapolation-amount"));
   (void)listenForSettingChanges<int64_t>(
       "extrapolation-amount", [](int64_t value) { setLeadScale(value); });
@@ -3149,6 +3168,17 @@ class $modify(MyBGL, GJBaseGameLayer) {
     return player;
   }
 
+  // The next prediction starts from nothing, as at the start of a level.
+  void restartPrediction() {
+    m_fields->p1 = PlayerState();
+    m_fields->p2 = PlayerState();
+    // the level clock jumps on a reset: resync the presentation clock
+    m_fields->m_pacer.invalidate();
+    m_fields->m_objectMotion.clear();
+    m_fields->m_cameraTargets.clear();
+    m_fields->m_dualAhead = {};
+  }
+
   void visit() override {
     auto playLayer = geode::cast::typeinfo_cast<PlayLayer *>(this);
     if (!playLayer) {
@@ -3183,6 +3213,10 @@ class $modify(MyBGL, GJBaseGameLayer) {
     if (g_softToggle || paused || (platformer && mirroring)) {
       GJBaseGameLayer::visit();
       return;
+    }
+    if (g_restartPrediction) {
+      g_restartPrediction = false;
+      restartPrediction();
     }
 
     // (the snapshot includes the camera tweens; restoreSimulationState below
@@ -4617,13 +4651,7 @@ class $modify(MyPlayLayer, PlayLayer) {
     g_costCheck.report();
     auto myGL = static_cast<MyBGL *>(static_cast<GJBaseGameLayer *>(this));
     if (myGL) {
-      myGL->m_fields->p1 = PlayerState();
-      myGL->m_fields->p2 = PlayerState();
-      // the level clock jumps on a reset: resync the presentation clock
-      myGL->m_fields->m_pacer.invalidate();
-      myGL->m_fields->m_objectMotion.clear();
-      myGL->m_fields->m_cameraTargets.clear();
-      myGL->m_fields->m_dualAhead = {};
+      myGL->restartPrediction();
     }
   }
 
