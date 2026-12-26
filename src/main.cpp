@@ -605,6 +605,30 @@ struct PlatformerChoice {
 };
 
 struct PlayerState {
+  // On a slope that moves along with the player the icon keeps its height.
+  // The prediction does not move the slope and would slide down on it. This
+  // counts the physics steps on a slope in which the height did not change.
+  static constexpr int kLevelOnSlope = 3; // steps before the height is kept
+  int levelOnSlope = 0;
+  float slopeY = 0.f;
+
+  bool isLevel(PlayerObject *player) const {
+    return player->m_isOnSlope && !player->m_isSideways &&
+           std::fabs(player->getPositionY() - slopeY) < 0.01f;
+  }
+
+  // at the start of each real physics step
+  void noteSlope(PlayerObject *player) {
+    levelOnSlope =
+        isLevel(player) ? std::min(levelOnSlope + 1, kLevelOnSlope) : 0;
+    slopeY = player->getPositionY();
+  }
+
+  // for the draw: still so after the last step?
+  bool keepsHeight(PlayerObject *player) const {
+    return levelOnSlope >= kLevelOnSlope && isLevel(player);
+  }
+
   PlatformerChoice choice;
   CCPoint lastPos = {0, 0};
   CCPoint lastVel = {0, 0};
@@ -3951,8 +3975,18 @@ class $modify(MyBGL, GJBaseGameLayer) {
       // physics steps. Some levels make a D block follow the wave all the
       // way; there the wave flies diagonally while touching it and must be
       // extrapolated in both directions.
-      if (real->m_stateDartSlide > 0 && !real->m_isOnSlope &&
-          std::fabs(origPos.y - state.lastPos.y) < 0.01f) {
+      // The same on a slope that moves along (see PlayerState::noteSlope).
+      bool slides = real->m_stateDartSlide > 0 && !real->m_isOnSlope &&
+                    std::fabs(origPos.y - state.lastPos.y) < 0.01f;
+      if (slides || state.keepsHeight(real)) {
+        if (g_predictionCheck) {
+          // compare what is drawn
+          for (auto &slot : state.predicted) {
+            if (slot.step > state.realSteps) {
+              slot.pos.y = origPos.y;
+            }
+          }
+        }
         fakePos.y = origPos.y;
         fakeRobPos.y = origRob.y;
         for (int i = 0; i < state.pathCount; ++i) {
@@ -4555,6 +4589,7 @@ class $modify(MyPlayer, PlayerObject) {
       // the previous physics step is complete here: compare it with what
       // the prediction drew for it (reads only)
       checkPrediction(this, *state);
+      state->noteSlope(this);
       if (this->m_isPlatformer) {
         judgePlatformer(this, *state);
       }
